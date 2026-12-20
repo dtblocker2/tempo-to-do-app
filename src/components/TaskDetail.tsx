@@ -293,7 +293,7 @@ export function TaskDetail({ taskId }: { taskId: string }) {
           <div className="prop-row">
             <div className="prop-label"><Repeat2 size={15} /><span>Repeat</span></div>
             <div className="prop-control">
-              <select className="field field-select" value={task.repeat} onChange={(e) => updateTask(task.id, { repeat: e.target.value as Repeat, ...(e.target.value === 'none' ? { repeatEvery: undefined, repeatAnchorDate: undefined } : {}) })} aria-label="Repeat rule">
+              <select className="field field-select" value={task.repeat} onChange={(e) => updateTask(task.id, { repeat: e.target.value as Repeat, ...(e.target.value === 'none' ? { repeatEvery: undefined, repeatAnchorDate: undefined, repeatDays: undefined } : e.target.value !== 'weekly' ? { repeatDays: undefined } : {}) })} aria-label="Repeat rule">
                 {REPEAT_OPTIONS.map((r) => <option key={r} value={r}>{REPEAT_LABEL[r]}</option>)}
               </select>
               {task.repeat !== 'none' && (
@@ -309,6 +309,29 @@ export function TaskDetail({ taskId }: { taskId: string }) {
                     aria-label={`Repeat every how many ${repeatUnit(task.repeat)}s`}
                   />
                   <span>{repeatUnit(task.repeat)}{repeatEveryValue(task.repeatEvery) === 1 ? '' : 's'}</span>
+                </div>
+              )}
+              {task.repeat === 'weekly' && (
+                <div className="repeat-days-row">
+                  <span>On</span>
+                  {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((label, day) => {
+                    const active = (task.repeatDays ?? []).includes(day);
+                    return (
+                      <button
+                        key={label}
+                        type="button"
+                        className={`repeat-day-chip ${active ? 'is-active' : ''}`}
+                        onClick={() => {
+                          const cur = task.repeatDays ?? [];
+                          const next = active ? cur.filter((d) => d !== day) : [...cur, day].sort((a, b) => a - b);
+                          updateTask(task.id, { repeatDays: next.length > 0 ? next : undefined });
+                        }}
+                        aria-pressed={active}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -363,10 +386,14 @@ export function TaskDetail({ taskId }: { taskId: string }) {
             <input
               value={subtaskInput}
               onChange={(e) => setSubtaskInput(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') addSubtask(); }}
-              placeholder="Add a subtask and press Enter"
+              onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addSubtask(); } }}
+              enterKeyHint="done"
+              inputMode="text"
+              autoCapitalize="sentences"
+              placeholder="Add a subtask"
               aria-label="New subtask"
             />
+            <button type="button" className="btn btn-primary btn-sm" onClick={addSubtask} disabled={!subtaskInput.trim()} aria-label="Add subtask">Add</button>
           </div>
         </section>
 

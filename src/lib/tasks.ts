@@ -89,7 +89,7 @@ export const repeatSummary = (repeat: Repeat, every?: number): string => {
   return n === 1 ? `Every ${unit}` : `Every ${n} ${unit}s`;
 };
 
-export const nextRepeatKey = (repeat: Repeat, fromKey: string, every = 1): string => {
+export const nextRepeatKey = (repeat: Repeat, fromKey: string, every = 1, repeatDays?: number[]): string => {
   const from = parseKey(fromKey);
   const n = repeatEveryValue(every);
   switch (repeat) {
@@ -106,8 +106,18 @@ export const nextRepeatKey = (repeat: Repeat, fromKey: string, every = 1): strin
       }
       return dateKey(next);
     }
-    case 'weekly':
+    case 'weekly': {
+      // When weekdays are chosen (for example every Monday), use the next chosen weekday.
+      if (repeatDays && repeatDays.length > 0) {
+        const allowed = new Set(repeatDays);
+        let next = addDays(from, 1);
+        for (let i = 0; i < 370; i += 1) {
+          if (allowed.has(getDay(next))) return dateKey(next);
+          next = addDays(next, 1);
+        }
+      }
       return dateKey(addWeeks(from, n));
+    }
     case 'monthly':
       return dateKey(addMonths(from, n));
     case 'yearly':
@@ -121,15 +131,27 @@ export const nextRepeatKey = (repeat: Repeat, fromKey: string, every = 1): strin
  * The next repeat date after `afterKey`. Missed repeats are skipped over so the
  * next task always lands in the future (or after the moved occurrence).
  */
-export const nextRepeatDateKey = (repeat: Repeat, baseKey: string, every: number, afterKey: string): string => {
+export const nextRepeatDateKey = (repeat: Repeat, baseKey: string, every: number, afterKey: string, repeatDays?: number[]): string => {
   if (repeat === 'none') return baseKey;
-  let next = nextRepeatKey(repeat, baseKey, every);
+  let next = nextRepeatKey(repeat, baseKey, every, repeatDays);
   let guard = 0;
   while (next <= afterKey && guard < 2000) {
-    next = nextRepeatKey(repeat, next, every);
+    next = nextRepeatKey(repeat, next, every, repeatDays);
     guard += 1;
   }
   return next;
+};
+
+export const REPEAT_DAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+/** Short repeat summary that includes chosen weekdays. */
+export const repeatDaysSummary = (repeat: Repeat, every?: number, repeatDays?: number[]): string => {
+  if (repeat === 'weekly' && repeatDays && repeatDays.length > 0) {
+    const names = [...repeatDays].sort((a, b) => a - b).map((d) => REPEAT_DAY_LABELS[d] ?? '').filter(Boolean);
+    const n = repeatEveryValue(every);
+    return `${n > 1 ? `Every ${n} weeks on` : 'Every'} ${names.join(', ')}`;
+  }
+  return repeatSummary(repeat, every);
 };
 
 export const taskDueAt = (task: Task): Date | null => dateTime(task.dueDate, task.dueTime);
@@ -206,8 +228,12 @@ export const taskMatchesFilter = (task: Task, filter: CustomFilter, todayKey = d
   return true;
 };
 
-export const sortTasks = (tasks: Task[], mode: 'smart' | 'time' | 'priority' | 'created' = 'smart'): Task[] => {
+export const sortTasks = (tasks: Task[], mode: 'smart' | 'time' | 'priority' | 'created' | 'manual' = 'smart'): Task[] => {
   const copy = [...tasks];
+  if (mode === 'manual') {
+    copy.sort((a, b) => a.order - b.order || a.createdAt.localeCompare(b.createdAt));
+    return copy;
+  }
   copy.sort((a, b) => {
     if (mode === 'priority') {
       const p = PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority];

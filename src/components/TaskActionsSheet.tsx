@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
-import { createPortal } from 'react-dom';
-import { Ban, CalendarClock, Check, Clock, Copy, Flag, List as ListIcon, RotateCcw, SkipForward, Trash2, X } from 'lucide-react';
+import { Ban, CalendarClock, Check, Clock, Copy, Flag, List as ListIcon, Play, RotateCcw, SkipForward, Timer, Trash2, X } from 'lucide-react';
+import { setTimerTask, startTimer, switchTimerMode, type TimerDurations } from '../lib/timer';
 import type { Priority, Task } from '../types';
-import { dateKey } from '../lib/date';
+import { addDaysKey, dateKey, prettyDay } from '../lib/date';
 import { useStore } from '../lib/store';
-import { buildTaskTimePatch, PRIORITY_COLOR, PRIORITY_LABEL, repeatSummary } from '../lib/tasks';
+import { buildTaskTimePatch, PRIORITY_COLOR, PRIORITY_LABEL, repeatDaysSummary } from '../lib/tasks';
 import { useUi } from '../lib/ui';
 import { ListGlyph } from './ListIcon';
 
@@ -16,9 +16,10 @@ const PRIORITIES: Priority[] = ['none', 'low', 'medium', 'high'];
  * change priority, duplicate, mark won't do or delete the task.
  */
 export function TaskActionsSheet({ task, onClose }: { task: Task; onClose: () => void }) {
-  const { data, updateTask, toggleTask, skipRepeatOccurrence, duplicateTask, deleteTask, markTaskWontDo, notify } = useStore();
-  const { openTask } = useUi();
-  const [panel, setPanel] = useState<'root' | 'time' | 'list'>('root');
+  const { data, addTask, updateTask, toggleTask, skipRepeatOccurrence, duplicateTask, deleteTask, markTaskWontDo, notify } = useStore();
+  const { openTask, navigate } = useUi();
+  const [panel, setPanel] = useState<'root' | 'time' | 'list' | 'copy'>('root');
+  const [copyDate, setCopyDate] = useState(addDaysKey(dateKey(), 1));
 
   const initialStartDate = task.startDate ?? task.dueDate ?? dateKey();
   const initialStartTime = task.startTime ?? task.dueTime ?? '';
@@ -79,18 +80,25 @@ export function TaskActionsSheet({ task, onClose }: { task: Task; onClose: () =>
 
   const nextPriority = PRIORITIES[(PRIORITIES.indexOf(task.priority) + 1) % PRIORITIES.length];
 
+  const startTiming = (kind: 'focus' | 'stopwatch') => {
+    const durations: TimerDurations = {
+      focus: Math.max(1, data.settings.focusMinutes) * 60,
+      short: Math.max(1, data.settings.shortBreak) * 60,
+      long: Math.max(1, data.settings.longBreak) * 60,
+    };
+    switchTimerMode(kind, durations);
+    setTimerTask(task.id);
+    startTimer(durations);
+    notify(kind === 'focus' ? 'Pomodoro started for this task' : 'Flow time started for this task', 'success');
+    onClose();
+    navigate({ kind: 'focus' });
+  };
+
   const sheet = (
-    <div
-      className="task-sheet-backdrop"
-      role="presentation"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="task-sheet" role="dialog" aria-modal="true" aria-label={`Quick actions for ${task.title}`}>
+    <div className="task-sheet" role="dialog" aria-label={`Quick actions for ${task.title}`}>
         <div className="task-sheet-head">
           <div>
-            <span className="task-sheet-kicker">{panel === 'time' ? 'Change time' : panel === 'list' ? 'Move to list' : 'Quick actions'}</span>
+            <span className="task-sheet-kicker">{panel === 'time' ? 'Change time' : panel === 'list' ? 'Move to list' : panel === 'copy' ? 'Copy to another day' : 'Quick actions'}</span>
             <strong>{task.title}</strong>
           </div>
           <button className="icon-btn" onClick={panel === 'root' ? onClose : () => setPanel('root')} aria-label={panel === 'root' ? 'Close quick actions' : 'Back to quick actions'}>
@@ -109,6 +117,14 @@ export function TaskActionsSheet({ task, onClose }: { task: Task; onClose: () =>
             >
               <Check size={17} />
               <span>{task.completed ? 'Reopen task' : 'Mark as done'}</span>
+            </button>
+            <button className="task-sheet-action" onClick={() => startTiming('focus')}>
+              <Timer size={17} />
+              <span>Start pomodoro</span>
+            </button>
+            <button className="task-sheet-action" onClick={() => startTiming('stopwatch')}>
+              <Play size={17} />
+              <span>Start flow time</span>
             </button>
             <button className="task-sheet-action" onClick={() => setPanel('time')}>
               <Clock size={17} />
@@ -140,6 +156,13 @@ export function TaskActionsSheet({ task, onClose }: { task: Task; onClose: () =>
             >
               <Flag size={17} style={{ color: PRIORITY_COLOR[task.priority] }} />
               <span>Priority: {PRIORITY_LABEL[task.priority]}</span>
+            </button>
+            <button
+              className="task-sheet-action"
+              onClick={() => setPanel('copy')}
+            >
+              <Copy size={17} />
+              <span>Copy to another day</span>
             </button>
             <button
               className="task-sheet-action"
@@ -217,13 +240,58 @@ export function TaskActionsSheet({ task, onClose }: { task: Task; onClose: () =>
                 <input type="checkbox" checked={onlyThisTime} onChange={(e) => setOnlyThisTime(e.target.checked)} />
                 <span>
                   <strong>Only this time</strong>
-                  <em>{repeatSummary(task.repeat, task.repeatEvery)} — the next task keeps the usual date.</em>
+                  <em>{repeatDaysSummary(task.repeat, task.repeatEvery, task.repeatDays)} — the next task keeps the usual date.</em>
                 </span>
               </label>
             )}
             <div className="task-sheet-buttons">
               <button className="btn btn-ghost btn-sm" onClick={clearTime}>Clear time</button>
               <button className="btn btn-primary btn-sm" onClick={saveTime}><Check size={14} /> Save time</button>
+            </div>
+          </div>
+        )}
+
+        {panel === 'copy' && (
+          <div className="task-sheet-panel">
+            <div className="task-sheet-time-grid">
+              <label className="form-field">
+                <span>Copy to date</span>
+                <input type="date" className="field" value={copyDate} onChange={(e) => setCopyDate(e.target.value)} />
+              </label>
+            </div>
+            <p className="task-sheet-hint">Tempo creates a new copy on this date. The original task and its results stay the same.</p>
+            <div className="task-sheet-buttons">
+              <button className="btn btn-ghost btn-sm" onClick={() => setPanel('root')}>Back</button>
+              <button
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  if (!copyDate) return;
+                  addTask({
+                    title: task.title,
+                    notes: task.notes,
+                    listId: task.listId,
+                    dueDate: copyDate,
+                    dueTime: task.dueTime,
+                    startDate: task.startDate ? copyDate : undefined,
+                    startTime: task.startTime,
+                    endDate: task.endDate ? copyDate : undefined,
+                    endTime: task.endTime,
+                    durationMin: task.durationMin,
+                    priority: task.priority,
+                    tags: [...task.tags],
+                    subtasks: task.subtasks.map((s) => ({ ...s, id: `${s.id}-copy-${Date.now()}`, done: false })),
+                    reminders: [...task.reminders],
+                    repeat: task.repeat,
+                    repeatEvery: task.repeatEvery,
+                    repeatDays: task.repeatDays ? [...task.repeatDays] : undefined,
+                    constantReminder: task.constantReminder,
+                  }, true);
+                  notify(`Copied “${task.title}” to ${prettyDay(copyDate)}`, 'success');
+                  onClose();
+                }}
+              >
+                <Check size={14} /> Copy task
+              </button>
             </div>
           </div>
         )}
@@ -246,8 +314,7 @@ export function TaskActionsSheet({ task, onClose }: { task: Task; onClose: () =>
           </div>
         )}
       </div>
-    </div>
   );
 
-  return createPortal(sheet, document.body);
+  return sheet;
 }

@@ -1,6 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
-import { BarChart3, Check, Coffee, Gauge, Pause, PictureInPicture, Play, Plus, RotateCcw, Settings2, SkipForward, Square, Timer, Trash2, Zap, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { BarChart3, Check, ChevronDown, Coffee, Gauge, Maximize2, Pause, Play, Plus, RotateCcw, Settings2, SkipForward, Square, Timer, Trash2, Zap, X } from 'lucide-react';
 import { addDaysKey, dateKey, prettyDay, prettyTime } from '../lib/date';
+import { FullScreenTimer } from '../components/FullScreenTimer';
+import { ListGlyph } from '../components/ListIcon';
 import { formatMinLabel } from '../lib/layers';
 import { getDndAccess, isNative, openDndSettings } from '../lib/android';
 import { useStore } from '../lib/store';
@@ -56,6 +59,10 @@ export function FocusView() {
   const [shortConfirm, setShortConfirm] = useState<'stopwatch' | 'focus' | 'reset' | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [taskMenuOpen, setTaskMenuOpen] = useState(false);
+  const [fsOpen, setFsOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number; width: number; maxHeight: number; up: boolean } | null>(null);
+  const taskTriggerRef = useRef<HTMLButtonElement>(null);
   const [dnd, setDndState] = useState({ granted: false, active: false });
   const autoStart = !!data.settings.autoStartNext;
 
@@ -131,11 +138,23 @@ export function FocusView() {
           ? 'Ready when you are'
           : 'Ready for a break';
 
+  const fromKey = addDaysKey(today, -7);
+  const toKey = addDaysKey(today, 7);
+  const taskDate = (t: (typeof data.tasks)[number]) => t.startDate ?? t.dueDate ?? '';
+  const taskStart = (t: (typeof data.tasks)[number]) => t.startTime ?? t.dueTime ?? '';
   const activeTasks = useMemo(
-    () => data.tasks.filter((t) => !t.completed).sort((a, b) => (a.dueDate ?? '9999').localeCompare(b.dueDate ?? '9999') || a.order - b.order),
-    [data.tasks],
+    () =>
+      data.tasks
+        .filter((t) => !t.completed && !t.wontDo)
+        .filter((t) => {
+          const d = t.startDate ?? t.dueDate ?? '';
+          return d !== '' && d >= fromKey && d <= toKey;
+        })
+        .sort((a, b) => (a.startDate ?? a.dueDate ?? '').localeCompare(b.startDate ?? b.dueDate ?? '') || (a.startTime ?? a.dueTime ?? '99:99').localeCompare(b.startTime ?? b.dueTime ?? '99:99') || a.order - b.order),
+    [data.tasks, fromKey, toKey],
   );
   const selectedTask = data.tasks.find((t) => t.id === timer.taskId);
+  const selectedList = selectedTask ? data.lists.find((l) => l.id === selectedTask.listId) : undefined;
 
   const sessionsToday = useMemo(
     () => data.focusSessions.filter((s) => dateKey(new Date(s.endedAt)) === today),
@@ -273,22 +292,12 @@ export function FocusView() {
     notify('Focus session removed', 'success');
   };
 
-  const popOut = () => {
-    const url = `${window.location.pathname}?popup=timer`;
-    const win = window.open(url, 'tempo-timer', 'width=400,height=620,resizable=yes');
-    if (!win) notify('Your browser blocked the timer window. Allow pop-ups for this site.', 'warning');
-    else notify('Timer opened in a small window', 'success');
-  };
-
   return (
     <div className="tool-page focus-page">
       <div className="page-head page-head-plain">
         <div className="page-head-row">
-          <div className="page-head-text">
-            <h1 className="page-title">Focus</h1>
-          </div>
           <div className="page-head-actions">
-            <button className="btn btn-ghost" onClick={popOut}><PictureInPicture size={16} /> Pop out timer</button>
+            <button className="btn btn-ghost" onClick={() => setFsOpen(true)}><Maximize2 size={16} /> Full screen</button>
             <button className="btn btn-ghost" onClick={() => setShowTune((v) => !v)}><Settings2 size={16} /> Tune</button>
             <button className="btn btn-ghost" onClick={() => openModal({ type: 'settings', tab: 'timeline' })}><Gauge size={16} /> Timeline layers</button>
           </div>
@@ -326,6 +335,14 @@ export function FocusView() {
               />
               <span>Auto-start next session or break</span>
             </label>
+            <label className="focus-dnd-toggle focus-auto-toggle">
+              <input
+                type="checkbox"
+                checked={data.settings.showSeconds !== false}
+                onChange={(e) => updateSettings({ showSeconds: e.target.checked })}
+              />
+              <span>Show seconds in full screen timer</span>
+            </label>
             <label className="focus-dnd-toggle">
               <input
                 type="checkbox"
@@ -350,16 +367,17 @@ export function FocusView() {
           <section className={`focus-card panel ${timer.running ? 'is-running' : ''} mode-${mode}`}>
             <span className="focus-orb focus-orb-a" />
             <span className="focus-orb focus-orb-b" />
-            <button className="btn btn-ghost btn-sm focus-popout-btn" onClick={popOut} title="Open the timer in a small separate window">
-              <PictureInPicture size={14} /> Pop out
+            <button className="btn btn-ghost btn-sm focus-popout-btn" onClick={() => setFsOpen(true)} title="Open the full screen timer">
+              <Maximize2 size={14} /> Full screen
             </button>
 
-            <div className="focus-tabs focus-tabs-4" role="tablist" aria-label="Timer mode">
-              {(['focus', 'short', 'long', 'stopwatch'] as TimerMode[]).map((m) => (
-                <button key={m} role="tab" aria-selected={mode === m} className={mode === m ? 'is-active' : ''} onClick={() => switchMode(m)}>
-                  {m === 'focus' ? 'Pomodoro' : m === 'short' ? 'Short break' : m === 'long' ? 'Long break' : 'Stopwatch'}
-                </button>
-              ))}
+            <div className="focus-tabs focus-tabs-2" role="tablist" aria-label="Timer mode">
+              <button role="tab" aria-selected={!isStopwatch} className={!isStopwatch ? 'is-active' : ''} onClick={() => { if (isStopwatch) switchMode('focus'); }}>
+                Pomodoro
+              </button>
+              <button role="tab" aria-selected={isStopwatch} className={isStopwatch ? 'is-active' : ''} onClick={() => { if (!isStopwatch) switchMode('stopwatch'); }}>
+                Flow time
+              </button>
             </div>
 
             <div className="focus-ring-wrap">
@@ -387,18 +405,88 @@ export function FocusView() {
             </div>
 
             <div className="focus-task-link">
-              <label htmlFor="focus-task">Now focusing on</label>
-              <select
-                id="focus-task"
-                className="field"
-                value={timer.taskId ?? ''}
-                onChange={(e) => setTimerTask(e.target.value || null)}
-              >
-                <option value="">No task linked — just focus</option>
-                {activeTasks.map((t) => (
-                  <option key={t.id} value={t.id}>{t.title}{t.dueDate === today ? ' · Today' : ''}</option>
-                ))}
-              </select>
+              <label>Now focusing on</label>
+              <div className="focus-task-picker">
+                <button
+                  type="button"
+                  ref={taskTriggerRef}
+                  className="focus-task-trigger"
+                  onClick={() => {
+                    if (taskMenuOpen) { setTaskMenuOpen(false); return; }
+                    const rect = taskTriggerRef.current?.getBoundingClientRect();
+                    const vh = window.innerHeight;
+                    const spaceBelow = rect ? vh - rect.bottom - 12 : 300;
+                    const spaceAbove = rect ? rect.top - 12 : 300;
+                    const up = spaceBelow < 220 && spaceAbove > spaceBelow;
+                    const maxHeight = Math.max(140, Math.min(340, up ? spaceAbove : spaceBelow));
+                    if (rect) {
+                      setMenuPos({
+                        left: Math.max(8, Math.min(rect.left, window.innerWidth - rect.width - 8)),
+                        top: up ? Math.max(8, rect.top - maxHeight - 6) : rect.bottom + 6,
+                        width: rect.width,
+                        maxHeight,
+                        up,
+                      });
+                    }
+                    setTaskMenuOpen(true);
+                  }}
+                  aria-haspopup="listbox"
+                  aria-expanded={taskMenuOpen}
+                >
+                  {selectedTask ? (
+                    <span className="focus-task-summary">
+                      <strong>{selectedTask.title}</strong>
+                      {selectedList && (
+                        <span className="focus-task-sub">
+                          <em style={{ color: selectedList.color }}><ListGlyph name={selectedList.icon} size={12} /> {selectedList.name}</em>
+                          <b>{(selectedTask.startDate ?? selectedTask.dueDate) ? prettyDay(selectedTask.startDate ?? selectedTask.dueDate!) : ''}{taskStart(selectedTask) ? ` · ${prettyTime(taskStart(selectedTask))}` : ''}{selectedTask.durationMin ? ` · ${formatMinLabel(selectedTask.durationMin)}` : ''}</b>
+                        </span>
+                      )}
+                    </span>
+                  ) : (
+                    <span className="focus-task-empty">No task linked — just focus</span>
+                  )}
+                  <ChevronDown size={16} />
+                </button>
+                {taskMenuOpen && createPortal(
+                  <div
+                    className="focus-task-menu"
+                    role="listbox"
+                    style={menuPos ? { position: 'fixed', left: menuPos.left, top: menuPos.top, width: menuPos.width, maxHeight: menuPos.maxHeight, zIndex: 5000 } : { position: 'fixed', zIndex: 5000, left: 12, right: 12, top: 90, maxHeight: '50vh' }}
+                  >
+                    <button
+                      type="button"
+                      className={`focus-task-option ${!timer.taskId ? 'is-active' : ''}`}
+                      onClick={() => { setTimerTask(null); setTaskMenuOpen(false); }}
+                    >
+                      <span className="focus-task-option-name">No task linked — just focus</span>
+                    </button>
+                    {activeTasks.length === 0 && <p className="focus-task-none">No open tasks from the last 7 days to the next 7 days.</p>}
+                    {activeTasks.map((t) => {
+                      const list = data.lists.find((l) => l.id === t.listId);
+                      const date = taskDate(t);
+                      const time = taskStart(t);
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          role="option"
+                          aria-selected={timer.taskId === t.id}
+                          className={`focus-task-option ${timer.taskId === t.id ? 'is-active' : ''}`}
+                          onClick={() => { setTimerTask(t.id); setTaskMenuOpen(false); }}
+                        >
+                          <span className="focus-task-option-name">{t.title}</span>
+                          <span className="focus-task-option-sub">
+                            {list && <em style={{ color: list.color }}><ListGlyph name={list.icon} size={11} /> {list.name}</em>}
+                            <b>{date ? prettyDay(date) : ''}{time ? ` ${prettyTime(time)}` : ''}{t.durationMin ? ` · ${formatMinLabel(t.durationMin)}` : ''}</b>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>,
+                  document.body,
+                )}
+              </div>
               {selectedTask && !selectedTask.completed && (
                 <button className="btn btn-soft btn-sm focus-done-btn" onClick={() => { toggleTask(selectedTask.id); setTimerTask(null); }}>
                   <Check size={14} /> Mark task done
@@ -517,6 +605,7 @@ export function FocusView() {
         </div>
       </div>
 
+      {fsOpen && <FullScreenTimer onClose={() => setFsOpen(false)} />}
       {stopModal && <StopwatchStopModal snapshot={stopModal} onClose={() => setStopModal(null)} />}
       {shortConfirm && (
         <ShortSessionModal

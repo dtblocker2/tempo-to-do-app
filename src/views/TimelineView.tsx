@@ -1,5 +1,5 @@
-import { useMemo, useRef, useState } from 'react';
-import { CalendarRange, Check, ChevronLeft, ChevronRight, GripVertical } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { CalendarRange, Check, ChevronLeft, ChevronRight, GripVertical, Plus } from 'lucide-react';
 import type { Task } from '../types';
 import { addDaysKey, dateKey, daysBetween, parseKey, prettyDay } from '../lib/date';
 import { useStore } from '../lib/store';
@@ -26,12 +26,16 @@ const stripMarkdown = (text: string): string => text.replace(/[#>*`_$]/g, ' ').r
 
 export function TimelineView({ tasks }: { tasks: Task[] }) {
   const { data, updateTask, toggleTask, notify } = useStore();
-  const { openTask } = useUi();
+  const { openTask, openModal } = useUi();
   const today = dateKey();
   const [startKey, setStartKey] = useState(addDaysKey(today, -1));
   const [drag, setDrag] = useState<DragState | null>(null);
   const dragRef = useRef<DragState | null>(null);
   const justDragged = useRef(false);
+  const longPressTimer = useRef<number | null>(null);
+  const longPressFired = useRef(false);
+  const longPressOrigin = useRef<{ x: number; y: number } | null>(null);
+  const longPressCleanup = useRef<(() => void) | null>(null);
 
   const allCompleted = tasks.length > 0 && tasks.every((t) => t.completed);
   const scheduled = useMemo(() => {
@@ -91,18 +95,66 @@ export function TimelineView({ tasks }: { tasks: Task[] }) {
         updateTask(task.id, {
           startDate: task.startDate ? nextStart : undefined,
           endDate: task.endDate ? nextEnd : undefined,
-          dueDate: nextDue,
+          dueDate: d.origDue ? addDaysKey(d.origDue, d.delta) : undefined,
         });
-        notify(`Moved “${task.title}” to ${prettyDay(nextDue)}`, 'success');
+        notify(`Moved “${task.title}” to ${prettyDay(nextDue)}`, 'success', () =>
+          updateTask(task.id, {
+            startDate: task.startDate ? d.origStart : undefined,
+            endDate: task.endDate ? d.origEnd : undefined,
+            dueDate: d.origDue,
+          }),
+        );
       } else {
         const nextEnd = addDaysKey(d.origStart, Math.max(0, d.origSpan + d.delta));
-        updateTask(task.id, { endDate: nextEnd, dueDate: task.dueDate ? nextEnd : nextEnd });
-        notify(`“${task.title}” now ends ${prettyDay(nextEnd)}`, 'success');
+        updateTask(task.id, { endDate: nextEnd, dueDate: task.dueDate ? nextEnd : undefined });
+        notify(`“${task.title}” now ends ${prettyDay(nextEnd)}`, 'success', () =>
+          updateTask(task.id, {
+            startDate: task.startDate,
+            endDate: task.endDate ? d.origEnd : undefined,
+            dueDate: task.dueDate,
+          }),
+        );
       }
     };
 
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp, { once: true });
+  };
+
+  const clearLongPress = () => {
+    if (longPressTimer.current) {
+      window.clearTimeout(longPressTimer.current);
+      longPressTimer.current = null;
+    }
+    longPressOrigin.current = null;
+    longPressCleanup.current?.();
+    longPressCleanup.current = null;
+  };
+
+  const startLongPress = (e: React.PointerEvent, dayIndex: number) => {
+    clearLongPress();
+    longPressFired.current = false;
+    const origin = { x: e.clientX, y: e.clientY };
+    longPressOrigin.current = origin;
+    const onMove = (ev: PointerEvent) => {
+      if (!longPressOrigin.current) return;
+      // A swipe scrolls the page. Only a still finger creates a task.
+      if (Math.hypot(ev.clientX - origin.x, ev.clientY - origin.y) > 10) clearLongPress();
+    };
+    window.addEventListener('pointermove', onMove, { passive: true });
+    window.addEventListener('pointercancel', clearLongPress, { passive: true });
+    window.addEventListener('pointerup', clearLongPress, { passive: true });
+    longPressCleanup.current = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointercancel', clearLongPress);
+      window.removeEventListener('pointerup', clearLongPress);
+    };
+    longPressTimer.current = window.setTimeout(() => {
+      longPressFired.current = true;
+      longPressTimer.current = null;
+      const key = days[Math.max(0, Math.min(DAYS - 1, dayIndex))];
+      openModal({ type: 'quickAdd', defaults: { dueDate: key } });
+    }, 520);
   };
 
   const shownRange = (start: string, end: string, state: DragState | null, taskId: string) => {
@@ -112,6 +164,17 @@ export function TimelineView({ tasks }: { tasks: Task[] }) {
     }
     return [start, end] as const;
   };
+
+  useEffect(() => {
+    return () => {
+      if (longPressTimer.current) {
+        window.clearTimeout(longPressTimer.current);
+        longPressTimer.current = null;
+      }
+      longPressCleanup.current?.();
+      longPressCleanup.current = null;
+    };
+  }, []);
 
   return (
     <div className="timeline-panel panel">
@@ -168,7 +231,19 @@ export function TimelineView({ tasks }: { tasks: Task[] }) {
                         <span className="tl-name">{task.title}</span>
                         <span className="tl-off">off view</span>
                       </button>
-                      <div className="timeline-track" style={{ width: DAYS * DAY_W }} />
+                      <div
+                        className="timeline-track"
+                        style={{ width: DAYS * DAY_W }}
+                        onPointerDown={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const idx = Math.floor((e.clientX - rect.left) / DAY_W);
+                          startLongPress(e, idx);
+                        }}
+                        onPointerUp={clearLongPress}
+                        onPointerMove={clearLongPress}
+                        onPointerCancel={clearLongPress}
+                        onPointerLeave={clearLongPress}
+                      />
                     </div>
                   );
                 }
@@ -188,7 +263,19 @@ export function TimelineView({ tasks }: { tasks: Task[] }) {
                       <span className="tl-glyph" style={{ color }}><ListGlyph name={list?.icon ?? 'Folder'} size={13} /></span>
                       <span className="tl-name">{task.title}</span>
                     </button>
-                    <div className="timeline-track" style={{ width: DAYS * DAY_W }}>
+                    <div
+                      className="timeline-track"
+                      style={{ width: DAYS * DAY_W }}
+                      onPointerDown={(e) => {
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const idx = Math.floor((e.clientX - rect.left) / DAY_W);
+                        startLongPress(e, idx);
+                      }}
+                      onPointerUp={clearLongPress}
+                      onPointerMove={clearLongPress}
+                      onPointerCancel={clearLongPress}
+                      onPointerLeave={clearLongPress}
+                    >
                       {days.map((key) => (
                         <span key={key} className={`timeline-cell ${key === today ? 'is-today' : ''}`} style={{ width: DAY_W }} />
                       ))}

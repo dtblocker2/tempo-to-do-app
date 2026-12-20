@@ -462,9 +462,13 @@ export const defaultSettings: Settings = {
   timerSound: 'chime',
   reminderSound: 'soft',
   dndOnFocus: false,
+  showSeconds: true,
   timeline: { tasks: true, focus: true, events: true, habits: true, countdowns: true },
   showTaskDetails: false,
   hideCompletedInTimeline: false,
+  activeStart: '07:00',
+  activeEnd: '23:00',
+  collapseInactive: false,
   widgetTheme: 'simple',
   widgetDye: 'blue',
 };

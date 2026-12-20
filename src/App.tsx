@@ -21,6 +21,7 @@ import { CommandPalette } from './components/CommandPalette';
 import { LockScreen } from './components/LockScreen';
 import { TimerWatcher } from './components/TimerWatcher';
 import { AndroidBridge } from './components/AndroidBridge';
+import { WelcomeTour } from './components/WelcomeTour';
 import { TimerPopup } from './components/TimerPopup';
 import { TodayView } from './views/TodayView';
 import { TaskListView } from './views/TaskListView';
@@ -73,6 +74,13 @@ function AppShell() {
   const [modal, setModal] = useState<ModalState | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [locked, setLocked] = useState(() => hasPin() && !isUnlocked());
+  const [showTour, setShowTour] = useState(() => {
+    try {
+      return localStorage.getItem('tempo.tour.v1') !== 'done';
+    } catch {
+      return false;
+    }
+  });
 
   useReminders(data, notify);
 
@@ -255,6 +263,14 @@ function AppShell() {
           </div>
         </div>
         {modal && <ModalRouter modal={modal} />}
+        {showTour && !modal && (
+          <WelcomeTour
+            onDone={() => {
+              try { localStorage.setItem('tempo.tour.v1', 'done'); } catch { /* ignore */ }
+              setShowTour(false);
+            }}
+          />
+        )}
       </div>
     </UiContext.Provider>
   );

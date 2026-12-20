@@ -38,6 +38,7 @@ export function HabitEditorModal({ habitId }: { habitId?: string }) {
   const [unit, setUnit] = useState(existing?.unit ?? '');
   const [defaultDone, setDefaultDone] = useState(!!existing?.defaultDone);
   const [schedule, setSchedule] = useState<number[]>(existing?.schedule ?? [1, 2, 3, 4, 5, 6, 0]);
+  const [paused, setPaused] = useState(!!existing?.paused);
 
   const isGoal = period !== 'daily';
   const canSave = name.trim().length > 0 && (isGoal || schedule.length > 0);
@@ -77,6 +78,7 @@ export function HabitEditorModal({ habitId }: { habitId?: string }) {
       durationTarget: roundAmount(durationTarget, unitText ? 9999 : 600),
       unit: unitText || undefined,
       defaultDone: !isGoal && kind === 'check' ? defaultDone : false,
+      paused,
     };
     if (existing) {
       updateHabit(existing.id, payload);
@@ -241,6 +243,16 @@ export function HabitEditorModal({ habitId }: { habitId?: string }) {
           <label className="form-field">
             <span>Custom unit <em>optional</em></span>
             <input className="field" value={unit} onChange={(e) => setUnit(e.target.value)} placeholder="e.g. L, km, pages" maxLength={12} />
+          </label>
+        )}
+
+        {existing && (
+          <label className="habit-default-toggle habit-pause-toggle">
+            <input type="checkbox" checked={paused} onChange={(e) => setPaused(e.target.checked)} />
+            <span>
+              <strong>Pause this habit</strong>
+              <em>It stays in your records but leaves the daily list until you resume it.</em>
+            </span>
           </label>
         )}
 

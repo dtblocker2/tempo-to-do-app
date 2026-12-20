@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
+  Ban,
   CalendarClock,
   CheckCircle2,
+  CheckSquare,
   ChevronDown,
+  X,
   Columns3,
   GanttChartSquare,
   List,
@@ -38,7 +41,7 @@ const VIEW_OPTIONS: { value: 'list' | 'board' | 'timeline'; label: string; hint:
   { value: 'timeline', label: 'Timeline', hint: 'Bars across two weeks', icon: <GanttChartSquare size={16} /> },
 ];
 
-type SortMode = 'smart' | 'time' | 'priority' | 'created';
+type SortMode = 'smart' | 'time' | 'priority' | 'created' | 'manual';
 
 const GROUP_TITLES: Record<string, string> = {
   overdue: 'Overdue',
@@ -53,7 +56,7 @@ const GROUP_TITLES: Record<string, string> = {
 const GROUP_ORDER = ['overdue', 'today', 'tomorrow', 'upcoming', 'someday'];
 
 export function TaskListView() {
-  const { data, addTask, notify, clearCompletedTasks, clearWontDoTasks } = useStore();
+  const { data, addTask, updateTask, notify, clearCompletedTasks, clearWontDoTasks, deleteTasks, completeTasks, markTasksWontDo } = useStore();
   const { nav, viewMode, setViewMode, openModal } = useUi();
   const today = dateKey();
   const tomorrow = addDaysKey(today, 1);
@@ -65,6 +68,9 @@ export function TaskListView() {
   const [draft, setDraft] = useState('');
   const [listening, setListening] = useState(false);
   const [confirmClear, setConfirmClear] = useState<'completed' | 'wontdo' | null>(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [dragTaskId, setDragTaskId] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const list = nav.kind === 'list' ? data.lists.find((l) => l.id === nav.id) : undefined;
@@ -74,6 +80,8 @@ export function TaskListView() {
     setCollapsed(new Set(nav.kind === 'smart' && nav.id === 'completed' ? [] : ['Completed']));
     setSortMode('smart');
     setDraft('');
+    setSelectMode(false);
+    setSelectedIds(new Set());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [navKey]);
 
@@ -234,6 +242,35 @@ export function TaskListView() {
     }
   };
 
+  const visibleTaskIds = useMemo(() => {
+    const idSet = new Set<string>();
+    scope.active.forEach((t) => idSet.add(t.id));
+    scope.completed.forEach((t) => idSet.add(t.id));
+    scope.wontdo.forEach((t) => idSet.add(t.id));
+    return idSet;
+  }, [scope]);
+
+  const toggleSelectId = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const exitSelect = () => {
+    setSelectMode(false);
+    setSelectedIds(new Set());
+  };
+
+  const allVisibleSelected = visibleTaskIds.size > 0 && [...visibleTaskIds].every((id) => selectedIds.has(id));
+  const toggleSelectAll = () => {
+    setSelectedIds(allVisibleSelected ? new Set() : new Set(visibleTaskIds));
+  };
+
+  const selectedTaskIds = [...selectedIds].filter((id) => visibleTaskIds.has(id));
+
   const toggleGroup = (key: string) => {
     setCollapsed((prev) => {
       const next = new Set(prev);
@@ -282,6 +319,15 @@ export function TaskListView() {
           </div>
           <div className="page-head-actions">
             {scopeSummary && <span className="head-summary">{scopeSummary}</span>}
+            {viewMode === 'list' && visibleTaskIds.size > 0 && (
+              <button
+                type="button"
+                className={`btn btn-soft ${selectMode ? 'is-active' : ''}`}
+                onClick={() => (selectMode ? exitSelect() : setSelectMode(true))}
+              >
+                {selectMode ? <X size={15} /> : <CheckSquare size={15} />} {selectMode ? 'Cancel' : 'Select'}
+              </button>
+            )}
             {isCompletedOnly && doneCount > 0 && (
               <button className="btn btn-soft" onClick={() => setConfirmClear('completed')}><Trash2 size={15} /> Clear completed</button>
             )}
@@ -308,6 +354,26 @@ export function TaskListView() {
       </div>
 
       <div className="task-content">
+        {selectMode && (
+          <div className="multi-bar panel">
+            <button type="button" className="btn btn-ghost btn-sm" onClick={toggleSelectAll}>
+              <CheckSquare size={14} /> {allVisibleSelected ? 'Unselect all' : 'Select all'}
+            </button>
+            <span className="multi-count">{selectedTaskIds.length} selected</span>
+            <div className="multi-actions">
+              <button type="button" className="btn btn-soft btn-sm" disabled={selectedTaskIds.length === 0} onClick={() => { completeTasks(selectedTaskIds); exitSelect(); }}>
+                <CheckCircle2 size={14} /> Complete
+              </button>
+              <button type="button" className="btn btn-soft btn-sm" disabled={selectedTaskIds.length === 0} onClick={() => { markTasksWontDo(selectedTaskIds); exitSelect(); }}>
+                <Ban size={14} /> Won't do
+              </button>
+              <button type="button" className="btn btn-danger-ghost btn-sm" disabled={selectedTaskIds.length === 0} onClick={() => { if (window.confirm(`Delete ${selectedTaskIds.length} selected ${selectedTaskIds.length === 1 ? 'task' : 'tasks'}?`)) { deleteTasks(selectedTaskIds); exitSelect(); } }}>
+                <Trash2 size={14} /> Delete
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="view-toolbar">
           {canAdd ? (
             <div className={`composer ${draft ? 'is-active' : ''}`}>
@@ -352,6 +418,7 @@ export function TaskListView() {
                 <span>Sort</span>
                 <select value={sortMode} onChange={(e) => setSortMode(e.target.value as SortMode)} aria-label="Sort tasks">
                   <option value="smart">Smart order</option>
+                  <option value="manual">Manual order (drag)</option>
                   <option value="time">Due time</option>
                   <option value="priority">Priority</option>
                   <option value="created">Newest first</option>
@@ -411,7 +478,35 @@ export function TaskListView() {
                     {!isCollapsed && (
                       <div className="task-list">
                         {group.tasks.map((task) => (
-                          <TaskRow key={task.id} task={task} showList={nav.kind !== 'list'} />
+                          <TaskRow
+                            key={task.id}
+                            task={task}
+                            showList={nav.kind !== 'list'}
+                            selectable={selectMode}
+                            selected={selectedIds.has(task.id)}
+                            onToggleSelect={toggleSelectId}
+                            draggable={!selectMode && (sortMode === 'manual' || sortMode === 'smart') && !task.completed && !task.wontDo}
+                            className={dragTaskId === task.id ? 'is-dragging' : ''}
+                            onDragStart={(e) => {
+                              e.dataTransfer.setData('text/plain', task.id);
+                              e.dataTransfer.effectAllowed = 'move';
+                              setDragTaskId(task.id);
+                            }}
+                            onDragEnd={() => setDragTaskId(null)}
+                            onDragOver={(e) => { if (dragTaskId && dragTaskId !== task.id) e.preventDefault(); }}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              const sourceId = e.dataTransfer.getData('text/plain') || dragTaskId;
+                              setDragTaskId(null);
+                              if (!sourceId || sourceId === task.id) return;
+                              const source = data.tasks.find((t) => t.id === sourceId);
+                              if (!source) return;
+                              updateTask(sourceId, { order: task.order });
+                              updateTask(task.id, { order: source.order });
+                              setSortMode('manual');
+                              notify(`Moved “${source.title}”`, 'success');
+                            }}
+                          />
                         ))}
                       </div>
                     )}

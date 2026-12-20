@@ -34,7 +34,7 @@ export function QuickAddModal() {
       title: parsed.title,
       listId: chosenListId,
       dueDate: parsed.dueDate ?? defaults?.dueDate,
-      dueTime: parsed.dueTime,
+      dueTime: parsed.dueTime ?? defaults?.dueTime,
       priority: parsed.priority,
       tags: parsed.tags,
       repeat: parsed.repeat,
@@ -115,7 +115,7 @@ export function QuickAddModal() {
             </span>
             {(parsed.dueDate || defaults?.dueDate) && (
               <span className="parse-chip">
-                <CalendarClock size={12} /> {prettyDay((parsed.dueDate ?? defaults?.dueDate)!)}{parsed.dueTime ? `, ${prettyTime(parsed.dueTime)}` : ''}
+                <CalendarClock size={12} /> {prettyDay((parsed.dueDate ?? defaults?.dueDate)!)}{(parsed.dueTime ?? defaults?.dueTime) ? `, ${prettyTime((parsed.dueTime ?? defaults?.dueTime)! )}` : ''}
               </span>
             )}
             {parsed.priority !== 'none' && <span className={`parse-chip prio-${parsed.priority}`}>Priority: {parsed.priority}</span>}

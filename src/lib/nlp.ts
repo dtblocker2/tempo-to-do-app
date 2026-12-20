@@ -206,6 +206,27 @@ export function parseTaskInput(raw: string, lists: TaskList[], now = new Date(),
   let dueDate: string | undefined;
   let dueTime: string | undefined;
 
+  const parseTimeToken = (value: string): number | null => {
+    const match = value.trim().toLowerCase().match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/);
+    if (!match) return null;
+    let hour = Number(match[1]);
+    const minute = match[2] ? Number(match[2]) : 0;
+    const meridiem = match[3];
+    if (minute > 59) return null;
+    if (meridiem === 'am') {
+      if (hour === 12) hour = 0;
+    } else if (meridiem === 'pm') {
+      if (hour !== 12) hour += 12;
+    }
+    if (hour < 0 || hour > 23) return null;
+    return hour * 60 + minute;
+  };
+
+  const formatTimeToken = (minutes: number): string => {
+    const normalized = ((minutes % (24 * 60)) + 24 * 60) % (24 * 60);
+    return `${String(Math.floor(normalized / 60)).padStart(2, '0')}:${String(normalized % 60).padStart(2, '0')}`;
+  };
+
   // A few friendly words that chrono treats loosely.
   if (/\btonight\b/i.test(text)) {
     dueDate = dateKey(now);
@@ -218,6 +239,31 @@ export function parseTaskInput(raw: string, lists: TaskList[], now = new Date(),
     dueTime = '12:00';
     matched.push('Today, 12:00 PM');
     text = text.replace(/\b(noon|midday)\b/i, ' ');
+  }
+
+  // Time range: "attend lecture from 11 to 13" becomes 11:00 for 2 hours.
+  const rangeMatch = text.match(/\b(?:from\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?:to|until|till|–|-)\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b/i);
+  if (rangeMatch) {
+    const matchedText = rangeMatch[0];
+    const accepted = /from/i.test(matchedText) || /:/.test(matchedText) || /am|pm/i.test(matchedText);
+    if (accepted) {
+      const start = parseTimeToken(rangeMatch[1]);
+      const endRaw = parseTimeToken(rangeMatch[2]);
+      if (start !== null && endRaw !== null) {
+        let end = endRaw;
+        if (end <= start) {
+          end += 12 * 60;
+          if (end <= start) end += 12 * 60;
+        }
+        const duration = end - start;
+        if (duration > 0 && duration <= 24 * 60) {
+          dueTime = formatTimeToken(start);
+          durationMin = duration;
+          matched.push(`${formatTimeToken(start)} – ${formatTimeToken(end)}`);
+          text = text.replace(matchedText, ' ');
+        }
+      }
+    }
   }
 
   if (!dueDate) {

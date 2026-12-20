@@ -19,6 +19,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Smartphone,
   Sun,
   Trash2,
@@ -60,6 +61,17 @@ const TABS: { id: SettingsTab; label: string; icon: typeof Palette }[] = [
   { id: 'data', label: 'Data & backup', icon: DatabaseBackup },
 ];
 
+const SETTINGS_KEYWORDS: Record<SettingsTab, string> = {
+  appearance: 'theme dark light accent colour color density compact week time zone',
+  widgets: 'home screen widget theme dye colours',
+  timeline: 'active hours start end collapse timeline layers calendar task details seconds',
+  notifications: 'reminder sound timer end seconds daily planning notifications',
+  integrations: 'calendar feeds ics import sync',
+  security: 'pin lock password private',
+  data: 'backup restore export import reset clear storage',
+  shortcuts: 'keyboard keys',
+};
+
 const TIMELINE_LAYERS: { key: keyof TimelineLayers; label: string }[] = [
   { key: 'tasks', label: 'Tasks' },
   { key: 'focus', label: 'Pomodoro and stopwatch records' },
@@ -98,6 +110,7 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
   const { closeModal, openModal } = useUi();
   const settings = data.settings;
   const [tab, setTab] = useState<SettingsTab>(initialTab && initialTab !== 'shortcuts' ? initialTab : 'appearance');
+  const [settingsQuery, setSettingsQuery] = useState('');
   const native = isNative();
   const [permission, setPermission] = useState<NotifPermission>(() =>
     native ? 'default' : typeof Notification !== 'undefined' ? Notification.permission : 'unsupported',
@@ -375,11 +388,28 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
     >
       <div className="settings-layout">
         <nav className="settings-nav" aria-label="Settings sections">
-          {TABS.map(({ id, label, icon: Icon }) => (
+          <label className="settings-search">
+            <Search size={14} />
+            <input
+              value={settingsQuery}
+              onChange={(e) => setSettingsQuery(e.target.value)}
+              placeholder="Search settings"
+              aria-label="Search settings"
+            />
+          </label>
+          {TABS.filter(({ id, label }) => {
+            const q = settingsQuery.trim().toLowerCase();
+            if (!q) return true;
+            const words = `${label} ${SETTINGS_KEYWORDS[id] ?? ''}`.toLowerCase();
+            return q.split(/\s+/).every((part) => words.includes(part));
+          }).map(({ id, label, icon: Icon }) => (
             <button key={id} className={tab === id ? 'is-active' : ''} onClick={() => setTab(id)}>
               <Icon size={16} /> <span>{label}</span> <ChevronRight size={14} className="settings-nav-arrow" />
             </button>
           ))}
+          {settingsQuery.trim() && !TABS.some(({ id, label }) => `${label} ${SETTINGS_KEYWORDS[id] ?? ''}`.toLowerCase().includes(settingsQuery.trim().toLowerCase())) && (
+            <p className="settings-search-empty">No settings section matches “{settingsQuery.trim()}”.</p>
+          )}
           <div className="settings-nav-sep" />
           <button onClick={() => openModal({ type: 'shortcuts' })}>
             <Keyboard size={16} /> <span>Keyboard shortcuts</span> <ChevronRight size={14} className="settings-nav-arrow" />
@@ -522,6 +552,24 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
                   <Switch checked={!!settings.hideCompletedInTimeline} onChange={(v) => updateSettings({ hideCompletedInTimeline: v })} label="Hide completed tasks on the timeline" />
                 </div>
               </div>
+
+              <div className="settings-subhead">
+                <h3>Active hours</h3>
+              </div>
+              <div className="settings-rows">
+                <div className="settings-row">
+                  <div><strong>Show only active hours</strong><em className="settings-row-hint">Hide early morning and late night hours on Day, 3 days and Week timelines.</em></div>
+                  <Switch checked={!!settings.collapseInactive} onChange={(v) => updateSettings({ collapseInactive: v })} label="Show only active hours" />
+                </div>
+                <div className="settings-row">
+                  <div><strong>Active time starts</strong></div>
+                  <input type="time" className="field" value={settings.activeStart ?? '07:00'} onChange={(e) => updateSettings({ activeStart: e.target.value || '07:00' })} aria-label="Active time starts" />
+                </div>
+                <div className="settings-row">
+                  <div><strong>Active time ends</strong></div>
+                  <input type="time" className="field" value={settings.activeEnd ?? '23:00'} onChange={(e) => updateSettings({ activeEnd: e.target.value || '23:00' })} aria-label="Active time ends" />
+                </div>
+              </div>
             </div>
           )}
 
@@ -581,6 +629,10 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
                 <div className="settings-row">
                   <div><strong>Auto-start next session or break</strong><em className="settings-row-hint">After focus ends, the break starts by itself. After a break ends, the next focus starts. Long breaks follow your focus count.</em></div>
                   <Switch checked={!!settings.autoStartNext} onChange={(v) => updateSettings({ autoStartNext: v })} label="Auto-start next session or break" />
+                </div>
+                <div className="settings-row">
+                  <div><strong>Show seconds in full screen timer</strong><em className="settings-row-hint">The full screen timer shows or hides the seconds digits.</em></div>
+                  <Switch checked={settings.showSeconds !== false} onChange={(v) => updateSettings({ showSeconds: v })} label="Show seconds in full screen timer" />
                 </div>
                 <div className="settings-row">
                   <div><strong>Timer end sound</strong><em className="settings-row-hint">Plays when a Pomodoro or break ends.</em></div>

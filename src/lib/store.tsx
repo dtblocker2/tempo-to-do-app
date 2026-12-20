@@ -18,6 +18,7 @@ import type {
   FocusSegment,
   FocusSession,
   Habit,
+  TaskHistoryEntry,
   KanbanBoard,
   KanbanColumn,
   LoanItem,
@@ -80,6 +81,7 @@ interface ToastState {
   id: number;
   message: string;
   tone: 'default' | 'success' | 'warning';
+  undo?: () => void;
 }
 
 export interface FeedSyncSummary {
@@ -104,6 +106,9 @@ interface StoreValue {
   clearCompletedTasks: () => void;
   clearWontDoTasks: () => void;
   deleteTask: (id: string) => void;
+  deleteTasks: (ids: string[]) => void;
+  completeTasks: (ids: string[]) => void;
+  markTasksWontDo: (ids: string[]) => void;
   duplicateTask: (id: string) => void;
   addList: (input: Pick<TaskList, 'name' | 'color' | 'icon' | 'background'> & Partial<TaskList>) => TaskList;
   updateList: (id: string, patch: Partial<TaskList>) => void;
@@ -155,17 +160,19 @@ interface StoreValue {
   addDiary: (input: Partial<DiaryEntry> & { date: string }) => DiaryEntry;
   updateDiary: (id: string, patch: Partial<DiaryEntry>) => void;
   deleteDiary: (id: string) => void;
+  deleteDiaries: (ids: string[]) => void;
   addDiaryFont: (input: Pick<DiaryFontFile, 'name' | 'family' | 'dataUrl' | 'format'>) => DiaryFontFile;
   deleteDiaryFont: (id: string) => void;
-  addDiaryFile: (input: Pick<Attachment, 'name' | 'type' | 'dataUrl'>) => Attachment;
+  addDiaryFile: (input: Pick<Attachment, 'name' | 'type' | 'dataUrl' | 'thumb'>) => Attachment;
   deleteDiaryFile: (id: string) => void;
   addCollaborator: (input: Pick<Collaborator, 'name' | 'email'>) => Collaborator;
   updateSettings: (patch: Partial<Settings>) => void;
+  updateBudgets: (patch: Record<string, number>) => void;
   updateProfile: (patch: Partial<Profile>) => void;
   importData: (raw: unknown) => boolean;
   resetData: () => void;
   clearData: () => void;
-  notify: (message: string, tone?: ToastState['tone']) => void;
+  notify: (message: string, tone?: ToastState['tone'], undo?: () => void) => void;
 }
 
 const StoreContext = createContext<StoreValue | null>(null);
@@ -207,6 +214,8 @@ function loadData(): AppData {
           focusSessions: parsed.focusSessions ?? [],
           calendarFeeds: parsed.calendarFeeds ?? [],
           collaborators: parsed.collaborators ?? [],
+          taskHistory: parsed.taskHistory ?? [],
+          budgets: parsed.budgets ?? {},
         };
         return syncMeCollaborator(loaded, loaded.profile);
       }
@@ -240,6 +249,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [data, setData] = useState<AppData>(loadData);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimer = useRef<number | null>(null);
+  const undoHistory = useRef<{ message: string; undo: () => void }[]>([]);
   const dataRef = useRef(data);
   dataRef.current = data;
 
@@ -290,11 +300,30 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  const notify = useCallback((message: string, tone: ToastState['tone'] = 'default') => {
+  const showToast = useCallback((next: ToastState, ms: number) => {
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    setToast({ id: Date.now(), message, tone });
-    toastTimer.current = window.setTimeout(() => setToast(null), 3200);
+    setToast(next);
+    toastTimer.current = window.setTimeout(() => setToast(null), ms);
   }, []);
+
+  const undoLast = useCallback(() => {
+    const entry = undoHistory.current.pop();
+    if (!entry) return;
+    entry.undo();
+    const prev = undoHistory.current[undoHistory.current.length - 1];
+    showToast(
+      { id: Date.now(), message: `Undid: ${entry.message}`, tone: 'default', undo: prev ? undoLast : undefined },
+      prev ? 15000 : 4000,
+    );
+  }, [showToast]);
+
+  const notify = useCallback((message: string, tone: ToastState['tone'] = 'default', undo?: () => void) => {
+    if (undo) {
+      undoHistory.current.push({ message, undo });
+      if (undoHistory.current.length > 15) undoHistory.current.shift();
+    }
+    showToast({ id: Date.now(), message, tone, undo: undo ? undoLast : undefined }, undo ? 15000 : 3200);
+  }, [showToast, undoLast]);
 
   const addTask = useCallback<StoreValue['addTask']>((input, silent = false) => {
     const current = dataRef.current;
@@ -325,8 +354,26 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return task;
   }, [notify]);
 
+  const recordHistory = (prev: AppData, entry: Omit<TaskHistoryEntry, 'id' | 'at'>): AppData => ({
+    ...prev,
+    taskHistory: [
+      { id: uid('hist'), at: new Date().toISOString(), ...entry },
+      ...(prev.taskHistory ?? []),
+    ].slice(0, 200),
+  });
+
   const updateTask = useCallback<StoreValue['updateTask']>((id, patch) => {
-    setData((prev) => ({ ...prev, tasks: prev.tasks.map((t) => (t.id === id ? { ...t, ...patch } : t)) }));
+    setData((prev) => {
+      const target = prev.tasks.find((t) => t.id === id);
+      let next: AppData = { ...prev, tasks: prev.tasks.map((t) => (t.id === id ? { ...t, ...patch } : t)) };
+      const timeChanged = !!target && (patch.dueDate !== undefined || patch.dueTime !== undefined || patch.startDate !== undefined || patch.endDate !== undefined) && (patch.dueDate !== target.dueDate || patch.dueTime !== target.dueTime || patch.startDate !== target.startDate || patch.endDate !== target.endDate);
+      if (target && timeChanged) {
+        const date = patch.dueDate ?? target.dueDate;
+        const time = patch.dueTime ?? target.dueTime;
+        next = recordHistory(next, { taskId: id, title: target.title, action: 'moved', detail: `${date ?? 'No date'}${time ? ` ${time}` : ''}` });
+      }
+      return next;
+    });
   }, []);
 
   const toggleTask = useCallback<StoreValue['toggleTask']>((id) => {
@@ -348,7 +395,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const baseDue = task.repeatAnchorDate ?? task.dueDate ?? todayKey;
       // Never land on a date that is still missed or before the current task.
       const afterKey = task.dueDate && task.dueDate > todayKey ? task.dueDate : todayKey;
-      const nextDue = nextRepeatDateKey(task.repeat, baseDue, repeatEveryValue(task.repeatEvery), afterKey);
+      const nextDue = nextRepeatDateKey(task.repeat, baseDue, repeatEveryValue(task.repeatEvery), afterKey, task.repeatDays);
       const diff = task.dueDate ? daysBetween(task.dueDate, nextDue) : 0;
       next = {
         ...task,
@@ -368,7 +415,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     setData((prev) => {
       const updated = prev.tasks.map((t) => (t.id === id ? { ...t, completed: true, completedAt } : t));
-      return { ...prev, tasks: next ? [...updated, next] : updated };
+      const withTasks: AppData = { ...prev, tasks: next ? [...updated, next] : updated };
+      return recordHistory(withTasks, { taskId: id, title: task.title, action: 'completed' });
     });
 
     if (next?.dueDate) notify(`Nice work. Next repeat: ${prettyDay(next.dueDate)}`, 'success');
@@ -380,8 +428,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const todayKey = dateKey();
     const baseDue = task.repeatAnchorDate ?? task.dueDate ?? todayKey;
     const afterKey = task.dueDate && task.dueDate > todayKey ? task.dueDate : todayKey;
-    const nextDue = nextRepeatDateKey(task.repeat, baseDue, repeatEveryValue(task.repeatEvery), afterKey);
+    const nextDue = nextRepeatDateKey(task.repeat, baseDue, repeatEveryValue(task.repeatEvery), afterKey, task.repeatDays);
     const diff = task.dueDate ? daysBetween(task.dueDate, nextDue) : 0;
+    setData((prev) => recordHistory(prev, { taskId: id, title: task.title, action: 'skipped', detail: `Next: ${nextDue}` }));
     updateTask(id, {
       dueDate: nextDue,
       repeatAnchorDate: undefined,
@@ -392,10 +441,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [notify, updateTask]);
 
   const markTaskWontDo = useCallback<StoreValue['markTaskWontDo']>((id) => {
-    setData((prev) => ({
-      ...prev,
-      tasks: prev.tasks.map((t) => (t.id === id ? { ...t, wontDo: true, wontDoAt: new Date().toISOString(), completed: false, completedAt: undefined } : t)),
-    }));
+    setData((prev) => {
+      const target = prev.tasks.find((t) => t.id === id);
+      const withTasks: AppData = {
+        ...prev,
+        tasks: prev.tasks.map((t) => (t.id === id ? { ...t, wontDo: true, wontDoAt: new Date().toISOString(), completed: false, completedAt: undefined } : t)),
+      };
+      return target ? recordHistory(withTasks, { taskId: id, title: target.title, action: 'wontdo' }) : withTasks;
+    });
     notify('Task marked as won\'t do', 'warning');
   }, [notify]);
 
@@ -412,6 +465,35 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const deleteTask = useCallback<StoreValue['deleteTask']>((id) => {
     setData((prev) => ({ ...prev, tasks: prev.tasks.filter((t) => t.id !== id) }));
     notify('Task deleted');
+  }, [notify]);
+
+  const deleteTasks = useCallback<StoreValue['deleteTasks']>((ids) => {
+    if (ids.length === 0) return;
+    const set = new Set(ids);
+    setData((prev) => ({ ...prev, tasks: prev.tasks.filter((t) => !set.has(t.id)) }));
+    notify(ids.length === 1 ? 'Task deleted' : `${ids.length} tasks deleted`);
+  }, [notify]);
+
+  const completeTasks = useCallback<StoreValue['completeTasks']>((ids) => {
+    if (ids.length === 0) return;
+    const set = new Set(ids);
+    const nowIso = new Date().toISOString();
+    setData((prev) => ({
+      ...prev,
+      tasks: prev.tasks.map((t) => (set.has(t.id) ? { ...t, completed: true, completedAt: nowIso, wontDo: false, wontDoAt: undefined } : t)),
+    }));
+    notify(ids.length === 1 ? 'Task completed' : `${ids.length} tasks completed`, 'success');
+  }, [notify]);
+
+  const markTasksWontDo = useCallback<StoreValue['markTasksWontDo']>((ids) => {
+    if (ids.length === 0) return;
+    const set = new Set(ids);
+    const nowIso = new Date().toISOString();
+    setData((prev) => ({
+      ...prev,
+      tasks: prev.tasks.map((t) => (set.has(t.id) ? { ...t, wontDo: true, wontDoAt: nowIso, completed: false, completedAt: undefined } : t)),
+    }));
+    notify(ids.length === 1 ? 'Task marked as won\'t do' : `${ids.length} tasks marked as won\'t do`, 'warning');
   }, [notify]);
 
   const duplicateTask = useCallback<StoreValue['duplicateTask']>((id) => {
@@ -950,6 +1032,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     notify('Diary entry deleted');
   }, [notify]);
 
+  const deleteDiaries = useCallback<StoreValue['deleteDiaries']>((ids) => {
+    if (ids.length === 0) return;
+    const set = new Set(ids);
+    setData((prev) => ({ ...prev, diaries: prev.diaries.filter((d) => !set.has(d.id)) }));
+    notify(ids.length === 1 ? 'Diary entry deleted' : `${ids.length} diary entries deleted`);
+  }, [notify]);
+
   const addDiaryFont = useCallback<StoreValue['addDiaryFont']>((input) => {
     const font: DiaryFontFile = { id: uid('font'), ...input };
     setData((prev) => ({ ...prev, diaryFonts: [...(prev.diaryFonts ?? []), font] }));
@@ -1076,6 +1165,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setData((prev) => ({ ...prev, settings: { ...prev.settings, ...patch } }));
   }, []);
 
+  const updateBudgets = useCallback<StoreValue['updateBudgets']>((patch) => {
+    setData((prev) => ({ ...prev, budgets: { ...(prev.budgets ?? {}), ...patch } }));
+  }, []);
+
   const importData = useCallback<StoreValue['importData']>((raw) => {
     try {
       const outer = raw as Partial<AppData> & { kind?: string; data?: Partial<AppData> };
@@ -1165,6 +1258,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       clearCompletedTasks,
       clearWontDoTasks,
       deleteTask,
+      deleteTasks,
+      completeTasks,
+      markTasksWontDo,
       duplicateTask,
       addList,
       updateList,
@@ -1208,6 +1304,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       addDiary,
       updateDiary,
       deleteDiary,
+      deleteDiaries,
       addDiaryFont,
       deleteDiaryFont,
       addDiaryFile,
@@ -1222,22 +1319,26 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       deleteFocusSession,
       addCollaborator,
       updateSettings,
+      updateBudgets,
       updateProfile,
       importData,
       resetData,
       clearData,
       notify,
     }),
-    [data, addTask, updateTask, toggleTask, skipRepeatOccurrence, markTaskWontDo, clearCompletedTasks, clearWontDoTasks, deleteTask, duplicateTask, addList, updateList, deleteList, addFilter, updateFilter, deleteFilter, addHabit, updateHabit, deleteHabit, toggleHabit, setHabitValue, addHabitProgress, addCountdown, updateCountdown, deleteCountdown, addCalendarFeed, updateCalendarFeed, deleteCalendarFeed, syncCalendarFeed, syncAllCalendarFeeds, addBoard, updateBoard, deleteBoard, addBoardColumn, updateBoardColumn, deleteBoardColumn, addClass, updateClass, deleteClass, addCourseMark, updateCourseMark, deleteCourseMark, markClass, clearClassMark, addExtraClass, rescheduleClass, addLoan, updateLoan, deleteLoan, addDiary, updateDiary, deleteDiary, addDiaryFont, deleteDiaryFont, addDiaryFile, deleteDiaryFile, addTransaction, deleteTransaction, addWish, updateWish, deleteWish, allocateToWish, addFocusSession, deleteFocusSession, addCollaborator, updateSettings, updateProfile, importData, resetData, clearData, notify],
+    [data, addTask, updateTask, toggleTask, skipRepeatOccurrence, markTaskWontDo, clearCompletedTasks, clearWontDoTasks, deleteTask, deleteTasks, completeTasks, markTasksWontDo, duplicateTask, addList, updateList, deleteList, addFilter, updateFilter, deleteFilter, addHabit, updateHabit, deleteHabit, toggleHabit, setHabitValue, addHabitProgress, addCountdown, updateCountdown, deleteCountdown, addCalendarFeed, updateCalendarFeed, deleteCalendarFeed, syncCalendarFeed, syncAllCalendarFeeds, addBoard, updateBoard, deleteBoard, addBoardColumn, updateBoardColumn, deleteBoardColumn, addClass, updateClass, deleteClass, addCourseMark, updateCourseMark, deleteCourseMark, markClass, clearClassMark, addExtraClass, rescheduleClass, addLoan, updateLoan, deleteLoan, addDiary, updateDiary, deleteDiary, deleteDiaries, addDiaryFont, deleteDiaryFont, addDiaryFile, deleteDiaryFile, addTransaction, deleteTransaction, addWish, updateWish, deleteWish, allocateToWish, addFocusSession, deleteFocusSession, addCollaborator, updateSettings, updateBudgets, updateProfile, importData, resetData, clearData, notify],
   );
 
   return (
     <StoreContext.Provider value={value}>
       {children}
       {toast && (
-        <div className={`toast toast-${toast.tone}`} role="status" aria-live="polite">
+        <div className={`toast toast-${toast.tone} ${toast.undo ? 'has-undo' : ''}`} role="status" aria-live="polite">
           {toast.tone === 'success' ? <CheckCircle2 size={18} /> : toast.tone === 'warning' ? <TriangleAlert size={18} /> : <Info size={18} />}
           <span>{toast.message}</span>
+          {toast.undo && (
+            <button className="toast-undo" onClick={() => { const fn = toast.undo; setToast(null); fn?.(); }}>Undo</button>
+          )}
           <button className="toast-close" onClick={() => setToast(null)} aria-label="Dismiss">
             <X size={15} />
           </button>

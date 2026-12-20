@@ -3,7 +3,7 @@
  * No sound files are needed, so the app stays small and works offline.
  */
 
-export type SoundId = 'soft' | 'chime' | 'bell' | 'digital' | 'marimba' | 'arcade' | 'silent';
+export type SoundId = 'soft' | 'chime' | 'bell' | 'rain' | 'digital' | 'marimba' | 'arcade' | 'silent';
 
 export interface SoundOption {
   id: SoundId;
@@ -15,6 +15,7 @@ export const SOUND_OPTIONS: SoundOption[] = [
   { id: 'soft', label: 'Soft notes', hint: 'Two gentle notes' },
   { id: 'chime', label: 'Chime', hint: 'Three rising notes' },
   { id: 'bell', label: 'Bell', hint: 'Long ringing bell' },
+  { id: 'rain', label: 'Soft rain', hint: 'Gentle rain shower' },
   { id: 'digital', label: 'Digital', hint: 'Short beeps' },
   { id: 'marimba', label: 'Marimba', hint: 'Warm wooden pattern' },
   { id: 'arcade', label: 'Arcade', hint: 'Retro game blip' },
@@ -48,6 +49,7 @@ const NOTES: Record<SoundId, Note[]> = {
     { freq: 1975.53, at: 0, dur: 0.75, gain: 0.05 },
     { freq: 2637.02, at: 0, dur: 0.45, gain: 0.025 },
   ],
+  rain: [],
   digital: [
     { freq: 1046.5, at: 0, dur: 0.1, type: 'square', gain: 0.05 },
     { freq: 1318.51, at: 0.14, dur: 0.12, type: 'square', gain: 0.05 },
@@ -90,6 +92,32 @@ export function playSound(sound: unknown): void {
     const ctx = new AudioCtor();
     const now = ctx.currentTime;
     let end = 0;
+    if (sound === 'rain') {
+      // Soft rain: filtered noise with a slow fade in and out.
+      const seconds = 1.8;
+      const buffer = ctx.createBuffer(1, Math.floor(ctx.sampleRate * seconds), ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < data.length; i += 1) {
+        const t = i / data.length;
+        const envelope = Math.min(1, t * 12) * Math.min(1, (1 - t) * 5);
+        data[i] = (Math.random() * 2 - 1) * envelope * 0.35;
+      }
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(1200, now);
+      filter.frequency.linearRampToValueAtTime(600, now + seconds);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.22, now);
+      source.connect(filter);
+      filter.connect(gain);
+      gain.connect(ctx.destination);
+      source.start(now);
+      source.stop(now + seconds);
+      window.setTimeout(() => void ctx.close().catch(() => undefined), (seconds + 0.4) * 1000);
+      return;
+    }
     NOTES[sound].forEach((note) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();

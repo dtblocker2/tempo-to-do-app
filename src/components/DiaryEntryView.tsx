@@ -5,6 +5,7 @@ import {
   Eye,
   FileText,
   ImagePlus,
+  Lock,
   MoreVertical,
   Palette,
   Pencil,
@@ -32,6 +33,7 @@ const STYLES: { id: DiaryStyle; label: string }[] = [
   { id: 'sticker', label: 'Dashed' },
 ];
 const COLORS = ['#1b2033', '#3a55d9', '#0b8261', '#be3873', '#b8730b', '#6346e6', '#0ea5b7', '#c2410c'];
+const BG_COLORS = ['', '#fffdf8', '#fef3c7', '#dbeafe', '#dcfce7', '#fce7f3', '#ede9fe', '#fee2e2', '#e0f2fe', '#f1f5f9', '#1f2937'];
 
 type Menu = 'format' | 'insert' | 'page' | 'more' | null;
 
@@ -58,6 +60,7 @@ export function DiaryEntryView({ entry, customFonts, onPatch, onDelete, onImport
   const kind = entry.kind ?? (entry.canvas ? 'drawing' : 'text');
   const [mode, setMode] = useState<'preview' | 'edit'>('preview');
   const [menu, setMenu] = useState<Menu>(null);
+  const [tagDraft, setTagDraft] = useState((entry.tags ?? []).join(', '));
   const [canvasOpen, setCanvasOpen] = useState(false);
   const [annotateDoc, setAnnotateDoc] = useState<DiaryCanvasDoc | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -255,6 +258,7 @@ export function DiaryEntryView({ entry, customFonts, onPatch, onDelete, onImport
     fontSize: `${entry.fontSize ?? 17}px`,
     color: textColor,
     '--diary-color': entry.color,
+    backgroundColor: entry.bgColor || undefined,
     backgroundImage: entry.background ? `url(${entry.background})` : undefined,
     backgroundSize: 'cover',
     backgroundPosition: 'center',
@@ -289,6 +293,22 @@ export function DiaryEntryView({ entry, customFonts, onPatch, onDelete, onImport
             <input type="range" min={12} max={34} value={entry.fontSize ?? 17} onChange={(e) => onPatch({ fontSize: Number(e.target.value) })} />
           </label>
           <div className="form-field">
+            <span>Background colour</span>
+            <div className="color-row diary-bg-colors">
+              {BG_COLORS.map((c) => (
+                <button
+                  key={c || 'default'}
+                  type="button"
+                  className={`color-swatch diary-bg-swatch ${(entry.bgColor ?? '') === c ? 'is-active' : ''}`}
+                  style={{ background: c || 'var(--surface, #fff)' }}
+                  onClick={() => onPatch({ bgColor: c || undefined })}
+                  aria-label={c ? `Background colour ${c}` : 'Default background'}
+                >{c === '' ? '∅' : ''}</button>
+              ))}
+              <input type="color" className="diary-color-input" value={entry.bgColor || '#fffdf8'} onChange={(e) => onPatch({ bgColor: e.target.value })} aria-label="Custom background colour" />
+            </div>
+          </div>
+          <div className="form-field">
             <span>Text colour</span>
             <div className="color-row diary-colors">
               {COLORS.map((c) => (
@@ -302,6 +322,19 @@ export function DiaryEntryView({ entry, customFonts, onPatch, onDelete, onImport
             <select className="field" value={entry.style} onChange={(e) => onPatch({ style: e.target.value as DiaryStyle })}>
               {STYLES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
             </select>
+          </label>
+          <label className="form-field">
+            <span>Tags <em>separate with commas</em></span>
+            <input
+              className="field"
+              value={tagDraft}
+              placeholder="ideas, work, family"
+              onChange={(e) => setTagDraft(e.target.value)}
+              onBlur={() => {
+                const tags = tagDraft.split(',').map((t) => t.trim().replace(/^#/, '')).filter(Boolean).filter((t, i, arr) => arr.indexOf(t) === i);
+                onPatch({ tags: tags.length > 0 ? tags : undefined });
+              }}
+            />
           </label>
           <div className="diary-font-token">
             <span className="diary-fs-label">Font for a text portion</span>
@@ -360,15 +393,26 @@ export function DiaryEntryView({ entry, customFonts, onPatch, onDelete, onImport
             <div className="diary-attachments">
               <span className="diary-fs-label">Attached files</span>
               {(entry.attachments ?? []).map((a) => {
-                const canAnnotate = a.type.startsWith('image/') || a.type === 'application/pdf' || a.name.toLowerCase().endsWith('.pdf');
                 return (
                   <div key={a.id} className="diary-attachment-row">
-                    <a href={a.dataUrl} download={a.name} className="link-btn">{a.name}</a>
-                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => void openFileViewer(a)}><Eye size={13} /> View</button>
-                    {canAnnotate && (
-                      <button type="button" className="btn btn-ghost btn-sm" onClick={() => void annotateAttachment(a)}><PenTool size={13} /> Annotate</button>
+                    <button type="button" className="link-btn diary-attachment-open" onClick={() => void openFileViewer(a)} title={`Open ${a.name}`}>{a.name}</button>
+                    {a.type.startsWith('image/') && (
+                      <button type="button" className="diary-file-thumb diary-file-thumb-sm" onClick={() => void openFileViewer(a)} aria-label={`Open ${a.name}`}>
+                        <img src={a.thumb ?? a.dataUrl} alt={a.name} loading="lazy" decoding="async" />
+                      </button>
                     )}
-                    <button type="button" className="icon-btn" onClick={() => onPatch({ attachments: (entry.attachments ?? []).filter((x) => x.id !== a.id) })} aria-label="Remove attachment"><X size={12} /></button>
+                    {a.type.startsWith('audio/') && <audio controls src={a.dataUrl} className="diary-inline-media" />}
+                    {a.type.startsWith('video/') && (
+                      <video
+                        controls
+                        playsInline
+                        preload="metadata"
+                        src={a.dataUrl}
+                        className="diary-inline-media"
+                        onPlay={(e) => { document.querySelectorAll('video').forEach((v) => { if (v !== e.currentTarget) v.pause(); }); }}
+                        onClick={(e) => { const v = e.currentTarget; if (v.requestFullscreen) void v.requestFullscreen().catch(() => undefined); }}
+                      />
+                    )}
                   </div>
                 );
               })}
@@ -390,6 +434,14 @@ export function DiaryEntryView({ entry, customFonts, onPatch, onDelete, onImport
 
       {menu === 'more' && (
         <div className="diary-fs-menu-body diary-fs-menu-narrow">
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => { onPatch({ locked: !entry.locked }); setMenu(null); notify(entry.locked ? 'Entry is public again' : 'Entry locked. It now needs your PIN.', 'success'); }}
+          >
+            <Lock size={14} /> {entry.locked ? 'Unlock this entry' : 'Lock this private entry'}
+          </button>
+          {entry.locked && <p className="diary-fs-hint">Locked entries need your app PIN from Settings before they open.</p>}
           <button type="button" className="btn btn-danger-ghost btn-sm diary-fs-delete" onClick={() => { setMenu(null); onDelete(); }}><Trash2 size={14} /> Delete entry</button>
         </div>
       )}
@@ -476,15 +528,21 @@ export function DiaryEntryView({ entry, customFonts, onPatch, onDelete, onImport
 
       {fileViewer && (
         <Modal title={fileViewer.name} onClose={() => { setFileViewer(null); setPdfPages([]); }} size="lg">
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="diary-viewer">
             {fileViewer.type.startsWith('image/') && (
-              <img src={fileViewer.dataUrl} alt={fileViewer.name} style={{ maxWidth: '100%', maxHeight: '70vh', objectFit: 'contain', borderRadius: 8 }} />
+              <img src={fileViewer.dataUrl} alt={fileViewer.name} className="diary-viewer-img" />
             )}
             {fileViewer.type.startsWith('audio/') && (
               <audio controls src={fileViewer.dataUrl} style={{ width: '100%' }} />
             )}
             {fileViewer.type.startsWith('video/') && (
-              <video controls src={fileViewer.dataUrl} style={{ width: '100%', maxHeight: '70vh', borderRadius: 8 }} />
+              <video
+                controls
+                playsInline
+                src={fileViewer.dataUrl}
+                style={{ width: '100%', maxHeight: '70vh', borderRadius: 8, background: '#000' }}
+                onClick={(e) => { const v = e.currentTarget; if (v.requestFullscreen) void v.requestFullscreen().catch(() => undefined); }}
+              />
             )}
             {(fileViewer.type === 'application/pdf' || fileViewer.name.toLowerCase().endsWith('.pdf')) && (
               pdfLoading ? (
@@ -500,6 +558,21 @@ export function DiaryEntryView({ entry, customFonts, onPatch, onDelete, onImport
             {!fileViewer.type.startsWith('image/') && !fileViewer.type.startsWith('audio/') && !fileViewer.type.startsWith('video/') && !(fileViewer.type === 'application/pdf' || fileViewer.name.toLowerCase().endsWith('.pdf')) && (
               <a href={fileViewer.dataUrl} download={fileViewer.name} className="btn btn-primary">Download {fileViewer.name}</a>
             )}
+            <div className="diary-viewer-actions">
+              {(fileViewer.type.startsWith('image/') || fileViewer.type === 'application/pdf' || fileViewer.name.toLowerCase().endsWith('.pdf')) && (
+                <button type="button" className="btn btn-soft btn-sm" onClick={() => { const att = fileViewer; setFileViewer(null); void annotateAttachment(att); }}><PenTool size={14} /> Annotate</button>
+              )}
+              <a href={fileViewer.dataUrl} download={fileViewer.name} className="btn btn-ghost btn-sm"><Upload size={14} /> Save</a>
+              <button
+                type="button"
+                className="btn btn-danger-ghost btn-sm"
+                onClick={() => {
+                  if (!window.confirm(`Remove ${fileViewer.name}?`)) return;
+                  onPatch({ attachments: (entry.attachments ?? []).filter((x) => x.id !== fileViewer.id) });
+                  setFileViewer(null);
+                }}
+              ><Trash2 size={14} /> Delete</button>
+            </div>
           </div>
         </Modal>
       )}

@@ -12,8 +12,11 @@ import {
   Feather,
   Highlighter,
   ImagePlus,
+  BoxSelect,
+  Lasso,
   Layers,
   Merge,
+  PaintBucket,
   Move,
   Palette,
   PenTool,
@@ -69,7 +72,7 @@ import {
   translateObject,
 } from '../lib/canvasDoc';
 
-type Tool = 'brush' | 'shape' | 'text' | 'select' | 'picker';
+type Tool = 'brush' | 'shape' | 'text' | 'select' | 'selectRect' | 'selectLasso' | 'bucket' | 'picker';
 type Panel = 'brush' | 'shapes' | 'text' | 'image' | 'layers' | 'page' | 'color' | null;
 
 const BRUSH_ICONS: Record<CanvasBrush, typeof PenTool> = {
@@ -83,6 +86,59 @@ const BRUSH_ICONS: Record<CanvasBrush, typeof PenTool> = {
 };
 
 const SWATCH_KEY = 'tempo.diary.swatches.v1';
+
+function pointInPolygon(x: number, y: number, pts: { x: number; y: number }[]): boolean {
+  if (pts.length < 3) return false;
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const xi = pts[i].x, yi = pts[i].y;
+    const xj = pts[j].x, yj = pts[j].y;
+    const intersect = ((yi > y) !== (yj > y)) && (x < ((xj - xi) * (y - yi)) / (yj - yi) + xi);
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '');
+  const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
+  const n = parseInt(full, 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function floodFill(ctx: CanvasRenderingContext2D, startX: number, startY: number, hexColor: string) {
+  const w = ctx.canvas.width;
+  const h = ctx.canvas.height;
+  if (startX < 0 || startY < 0 || startX >= w || startY >= h) return;
+  const img = ctx.getImageData(0, 0, w, h);
+  const data = img.data;
+  const si = (startY * w + startX) * 4;
+  const tr = data[si];
+  const tg = data[si + 1];
+  const tb = data[si + 2];
+  const ta = data[si + 3];
+  const [fr, fg, fb] = hexToRgb(hexColor);
+  if (tr === fr && tg === fg && tb === fb && ta === 255) return;
+  const stack: number[] = [startX, startY];
+  const visited = new Uint8Array(w * h);
+  const key = (x: number, y: number) => y * w + x;
+  while (stack.length) {
+    const y = stack.pop() as number;
+    const x = stack.pop() as number;
+    if (x < 0 || y < 0 || x >= w || y >= h) continue;
+    const k = key(x, y);
+    if (visited[k]) continue;
+    const i = k * 4;
+    if (data[i] !== tr || data[i + 1] !== tg || data[i + 2] !== tb || data[i + 3] !== ta) continue;
+    visited[k] = 1;
+    data[i] = fr;
+    data[i + 1] = fg;
+    data[i + 2] = fb;
+    data[i + 3] = 255;
+    stack.push(x + 1, y, x - 1, y, x, y + 1, x, y - 1);
+  }
+  ctx.putImageData(img, 0, 0);
+}
 
 const loadSwatches = (): string[] => {
   try {
@@ -264,7 +320,8 @@ type Drag =
   | { type: 'erase'; before: DiaryCanvasDoc; changed: boolean }
   | { type: 'move'; before: DiaryCanvasDoc; original: CanvasObject; startX: number; startY: number; changed: boolean }
   | { type: 'resize'; before: DiaryCanvasDoc; original: CanvasObject; startBounds: { x: number; y: number; w: number; h: number }; startX: number; startY: number; changed: boolean }
-  | { type: 'rotate'; before: DiaryCanvasDoc; original: CanvasObject; center: { x: number; y: number }; startAngle: number; changed: boolean };
+  | { type: 'rotate'; before: DiaryCanvasDoc; original: CanvasObject; center: { x: number; y: number }; startAngle: number; changed: boolean }
+  | { type: 'marquee'; before: DiaryCanvasDoc; mode: 'rect' | 'lasso'; startX: number; startY: number; x: number; y: number; points: { x: number; y: number }[] };
 
 interface TextDraft {
   x: number;
@@ -305,7 +362,7 @@ export function DiaryCanvasEditor({ initial, fallbackImage, title, customFonts =
   const [panel, setPanel] = useState<Panel>('brush');
   const [customSwatches, setCustomSwatches] = useState<string[]>(() => loadSwatches());
   const [swatchOpen, setSwatchOpen] = useState(false);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [textDraft, setTextDraft] = useState<TextDraft | null>(null);
   const [textFont, setTextFont] = useState('sans');
   const [textSize, setTextSize] = useState(34);
@@ -358,11 +415,37 @@ export function DiaryCanvasEditor({ initial, fallbackImage, title, customFonts =
       paintStrokeObject(ctx, drag.stroke, true);
     } else if (drag?.type === 'shape') {
       paintShapeObject(ctx, drag.shape);
+    } else if (drag?.type === 'marquee') {
+      ctx.save();
+      ctx.strokeStyle = '#4f6ef7';
+      ctx.fillStyle = 'rgba(79, 110, 247, 0.08)';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([6, 4]);
+      if (drag.mode === 'rect') {
+        const x = Math.min(drag.startX, drag.x);
+        const y = Math.min(drag.startY, drag.y);
+        const w = Math.abs(drag.x - drag.startX);
+        const h = Math.abs(drag.y - drag.startY);
+        ctx.fillRect(x, y, w, h);
+        ctx.strokeRect(x, y, w, h);
+      } else {
+        ctx.beginPath();
+        if (drag.points.length > 0) {
+          ctx.moveTo(drag.points[0].x, drag.points[0].y);
+          drag.points.slice(1).forEach((p) => ctx.lineTo(p.x, p.y));
+          ctx.closePath();
+        }
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      ctx.restore();
     }
-    if (selectedId) {
+    if (selectedIds.length > 0) {
       const layer = activeLayer(current);
-      const obj = layer.objects.find((o) => o.id === selectedId);
-      if (obj) {
+      selectedIds.forEach((sid) => {
+        const obj = layer.objects.find((o) => o.id === sid);
+        if (!obj) return;
         const b = objectBounds(obj);
         ctx.save();
         ctx.strokeStyle = '#4f6ef7';
@@ -389,10 +472,10 @@ export function DiaryCanvasEditor({ initial, fallbackImage, title, customFonts =
           ctx.fill();
           ctx.stroke();
         }
-        ctx.restore();
-      }
-    }
-  };
+                 ctx.restore();
+       });
+     }
+   };
 
   const scheduleDraw = () => {
     if (rafRef.current !== null) return;
@@ -433,7 +516,7 @@ export function DiaryCanvasEditor({ initial, fallbackImage, title, customFonts =
     if (!prev) return;
     h.future = [cloneDoc(docRef.current), ...h.future.slice(0, 19)];
     setDoc(prev);
-    setSelectedId(null);
+    setSelectedIds([]);
     bumpHistory();
   };
   const redo = () => {
@@ -442,7 +525,7 @@ export function DiaryCanvasEditor({ initial, fallbackImage, title, customFonts =
     if (!next) return;
     h.past = [...h.past.slice(-19), cloneDoc(docRef.current)];
     setDoc(next);
-    setSelectedId(null);
+    setSelectedIds([]);
     bumpHistory();
   };
   void histVer;
@@ -503,17 +586,80 @@ export function DiaryCanvasEditor({ initial, fallbackImage, title, customFonts =
       return;
     }
 
+    if (tool === 'bucket') {
+      const canvas = canvasRef.current;
+      const ctx = canvas?.getContext('2d');
+      if (!canvas || !ctx) return;
+      const w = docRef.current.width;
+      const h = docRef.current.height;
+      const refCanvas = document.createElement('canvas');
+      refCanvas.width = w;
+      refCanvas.height = h;
+      const rctx = refCanvas.getContext('2d');
+      if (!rctx) return;
+      renderCanvasDoc(rctx, docRef.current, imageCacheRef.current);
+      const refImg = rctx.getImageData(0, 0, w, h);
+      const ri = refImg.data;
+      const startX = Math.round(pt.x);
+      const startY = Math.round(pt.y);
+      if (startX < 0 || startY < 0 || startX >= w || startY >= h) return;
+      const si = (startY * w + startX) * 4;
+      const tr = ri[si];
+      const tg = ri[si + 1];
+      const tb = ri[si + 2];
+      const ta = ri[si + 3];
+      const [fr, fg, fb] = hexToRgb(color);
+      const out = document.createElement('canvas');
+      out.width = w;
+      out.height = h;
+      const octx = out.getContext('2d');
+      if (!octx) return;
+      const outImg = octx.createImageData(w, h);
+      const od = outImg.data;
+      const visited = new Uint8Array(w * h);
+      const stack: number[] = [startX, startY];
+      while (stack.length) {
+        const y = stack.pop() as number;
+        const x = stack.pop() as number;
+        if (x < 0 || y < 0 || x >= w || y >= h) continue;
+        const k = y * w + x;
+        if (visited[k]) continue;
+        const i = k * 4;
+        if (ri[i] !== tr || ri[i + 1] !== tg || ri[i + 2] !== tb || ri[i + 3] !== ta) continue;
+        visited[k] = 1;
+        od[i] = fr;
+        od[i + 1] = fg;
+        od[i + 2] = fb;
+        od[i + 3] = 255;
+        stack.push(x + 1, y, x - 1, y, x, y + 1, x, y - 1);
+      }
+      octx.putImageData(outImg, 0, 0);
+      const dataUrl = out.toDataURL('image/png');
+      mutateDoc((d) => {
+        const layer = activeLayer(d);
+        layer.objects.push({ id: newCanvasId('img'), kind: 'image', x: 0, y: 0, w, h, dataUrl, name: 'Bucket fill' });
+      });
+      return;
+    }
+
     e.currentTarget.setPointerCapture(e.pointerId);
 
-    if (tool === 'select') {
+    if (tool === 'select' || tool === 'selectRect' || tool === 'selectLasso') {
       const layer = activeLayer(docRef.current);
       const hit = hitObject(docRef.current, pt.x, pt.y, 6);
+      if (!hit && (tool === 'selectRect' || tool === 'selectLasso')) {
+        setSelectedIds([]);
+        dragRef.current = { type: 'marquee', before: cloneDoc(docRef.current), mode: tool === 'selectRect' ? 'rect' : 'lasso', startX: pt.x, startY: pt.y, x: pt.x, y: pt.y, points: [pt] };
+        e.currentTarget.setPointerCapture(e.pointerId);
+        scheduleDraw();
+        return;
+      }
       if (!hit) {
-        setSelectedId(null);
+        setSelectedIds([]);
         setStatus('');
         return;
       }
-      setSelectedId(hit.id);
+      setSelectedIds([hit.id]);
       const b = objectBounds(hit);
       const canResize = hit.kind === 'image' || (hit.kind === 'shape' && hit.shape !== 'line' && hit.shape !== 'arrow') || hit.kind === 'stroke';
       const center = { x: b.x + b.w / 2, y: b.y + b.h / 2 };
@@ -582,6 +728,13 @@ export function DiaryCanvasEditor({ initial, fallbackImage, title, customFonts =
       const prev = pts[pts.length - 1];
       if (prev && Math.hypot(pt.x - prev.x, pt.y - prev.y) < 0.7) return;
       pts.push({ x: pt.x, y: pt.y, t: prev && t <= prev.t ? prev.t + 0.1 : t, p: pressure });
+      scheduleDraw();
+      return;
+    }
+    if (drag.type === 'marquee') {
+      if (drag.mode === 'lasso') drag.points.push(pt);
+      drag.x = pt.x;
+      drag.y = pt.y;
       scheduleDraw();
       return;
     }
@@ -709,6 +862,31 @@ export function DiaryCanvasEditor({ initial, fallbackImage, title, customFonts =
       scheduleDraw();
       return;
     }
+    if (drag.type === 'marquee') {
+      const layer = activeLayer(docRef.current);
+      const minX = Math.min(drag.startX, drag.x);
+      const maxX = Math.max(drag.startX, drag.x);
+      const minY = Math.min(drag.startY, drag.y);
+      const maxY = Math.max(drag.startY, drag.y);
+      const picked: string[] = [];
+      if (drag.mode === 'rect') {
+        for (const obj of layer.objects) {
+          const b = objectBounds(obj);
+          if (b.x + b.w >= minX && b.x <= maxX && b.y + b.h >= minY && b.y <= maxY) picked.push(obj.id);
+        }
+      } else {
+        const pts = drag.points;
+        for (const obj of layer.objects) {
+          const b = objectBounds(obj);
+          const cx = b.x + b.w / 2;
+          const cy = b.y + b.h / 2;
+          if (pointInPolygon(cx, cy, pts)) picked.push(obj.id);
+        }
+      }
+      setSelectedIds(picked);
+      scheduleDraw();
+      return;
+    }
     if (drag.type === 'erase') {
       if (drag.changed) pushSnapshot(drag.before);
       return;
@@ -800,7 +978,7 @@ export function DiaryCanvasEditor({ initial, fallbackImage, title, customFonts =
       });
       growPageIfNeeded(Math.max(...added.map((a) => a.y + a.h)) + 80);
       setTool('select');
-      setSelectedId(added[added.length - 1].id);
+      setSelectedIds([added[added.length - 1].id]);
       setPanel(null);
       say(added.length === 1 ? 'Photo added. Drag it with Move.' : `${added.length} photos added.`);
     }
@@ -816,7 +994,7 @@ export function DiaryCanvasEditor({ initial, fallbackImage, title, customFonts =
       d.layers.push(layer);
       d.activeLayerId = layer.id;
     });
-    setSelectedId(null);
+    setSelectedIds([]);
   };
   const deleteLayer = () => {
     if (doc.layers.length <= 1) {
@@ -828,7 +1006,7 @@ export function DiaryCanvasEditor({ initial, fallbackImage, title, customFonts =
       d.layers = d.layers.filter((l) => l.id !== d.activeLayerId);
       d.activeLayerId = d.layers[Math.max(0, removedIndex - 1)].id;
     });
-    setSelectedId(null);
+    setSelectedIds([]);
   };
   const moveLayer = (dir: 1 | -1) => {
     const index = doc.layers.findIndex((l) => l.id === doc.activeLayerId);
@@ -854,7 +1032,7 @@ export function DiaryCanvasEditor({ initial, fallbackImage, title, customFonts =
       d.layers.splice(i, 1);
       d.activeLayerId = below.id;
     });
-    setSelectedId(null);
+    setSelectedIds([]);
     say('Layers combined.');
   };
   const toggleLayerVisible = (id: string) => {
@@ -869,32 +1047,32 @@ export function DiaryCanvasEditor({ initial, fallbackImage, title, customFonts =
     mutateDoc((d) => {
       activeLayer(d).objects = [];
     });
-    setSelectedId(null);
+    setSelectedIds([]);
   };
   const clearPage = () => {
     if (!window.confirm('Clear the whole page? Every layer is cleared.')) return;
     mutateDoc((d) => {
       d.layers.forEach((l) => { l.objects = []; });
     });
-    setSelectedId(null);
+    setSelectedIds([]);
   };
   const deleteSelected = () => {
-    if (!selectedId) return;
+    if (selectedIds.length === 0) return;
     mutateDoc((d) => {
       const layer = activeLayer(d);
-      layer.objects = layer.objects.filter((o) => o.id !== selectedId);
+      layer.objects = layer.objects.filter((o) => !selectedIds.includes(o.id));
     });
-    setSelectedId(null);
+    setSelectedIds([]);
   };
   const duplicateSelected = () => {
-    if (!selectedId) return;
-    const obj = active.objects.find((o) => o.id === selectedId);
+    if (selectedIds.length === 0) return;
+    const obj = active.objects.find((o) => o.id === selectedIds[0]);
     if (!obj) return;
     const copy = translateObject({ ...JSON.parse(JSON.stringify(obj)) as CanvasObject, id: newCanvasId('cp') }, 24, 24);
     mutateDoc((d) => {
       activeLayer(d).objects.push(copy);
     });
-    setSelectedId(copy.id);
+    setSelectedIds([copy.id]);
   };
 
   // ------------------------------------------------------------------ page
@@ -987,10 +1165,10 @@ export function DiaryCanvasEditor({ initial, fallbackImage, title, customFonts =
       if (typing) return;
       if (e.key === 'Escape') {
         if (textDraft) setTextDraft(null);
-        else if (selectedId) setSelectedId(null);
+        else if (selectedIds.length) setSelectedIds([]);
         else if (panel) setPanel(null);
       }
-      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId) {
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedIds.length) {
         e.preventDefault();
         deleteSelected();
       }
@@ -998,14 +1176,17 @@ export function DiaryCanvasEditor({ initial, fallbackImage, title, customFonts =
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [textDraft, selectedId, panel]);
+  }, [textDraft, selectedIds, panel]);
 
   const swatches = [...DEFAULT_SWATCHES, ...customSwatches];
   const toolHint: Record<Tool, string> = {
     brush: brush === 'eraser' ? 'Eraser — swipe over marks to remove them' : `${BRUSH_OPTIONS.find((b) => b.id === brush)?.label} · ${size}px · ${Math.round(opacity * 100)}%`,
     shape: `${SHAPE_OPTIONS.find((s) => s.id === shapeKind)?.label} — drag on the page`,
     text: 'Tap the page to add text',
-    select: selectedId ? 'Drag to move · drag the corner dot to resize' : 'Tap a mark to select it · double-tap text to edit',
+    select: selectedIds.length ? 'Drag to move · drag the corner dot to resize' : 'Tap a mark to select it · double-tap text to edit',
+    selectRect: 'Drag a rectangle to select marks inside it',
+    selectLasso: 'Draw a freehand loop to select marks inside it',
+    bucket: 'Tap a colour area to fill it with the current colour',
     picker: 'Tap the page to pick its colour',
   };
   const currentFonts = [...CANVAS_FONTS, ...customFonts.map((f) => ({ id: f.family, label: f.name, css: `'${f.family}', sans-serif` }))];
@@ -1033,6 +1214,9 @@ export function DiaryCanvasEditor({ initial, fallbackImage, title, customFonts =
         <button type="button" className={`ce-tool-btn ${tool === 'text' ? 'is-active' : ''}`} onClick={() => { setTool('text'); setPanel(panel === 'text' ? null : 'text'); }}><Type size={17} /><span>Text</span></button>
         <button type="button" className={`ce-tool-btn ${panel === 'image' ? 'is-active' : ''}`} onClick={() => setPanel(panel === 'image' ? null : 'image')}><ImagePlus size={17} /><span>Photo</span></button>
         <button type="button" className={`ce-tool-btn ${tool === 'select' ? 'is-active' : ''}`} onClick={() => { setTool('select'); setPanel(null); }}><Move size={17} /><span>Move</span></button>
+        <button type="button" className={`ce-tool-btn ${tool === 'selectRect' ? 'is-active' : ''}`} onClick={() => { setTool('selectRect'); setPanel(null); }}><BoxSelect size={17} /><span>Rect select</span></button>
+        <button type="button" className={`ce-tool-btn ${tool === 'selectLasso' ? 'is-active' : ''}`} onClick={() => { setTool('selectLasso'); setPanel(null); }}><Lasso size={17} /><span>Lasso</span></button>
+        <button type="button" className={`ce-tool-btn ${tool === 'bucket' ? 'is-active' : ''}`} onClick={() => { setTool('bucket'); setPanel(null); }}><PaintBucket size={17} /><span>Bucket</span></button>
         <button type="button" className={`ce-tool-btn ${tool === 'picker' ? 'is-active' : ''}`} onClick={() => { setTool('picker'); setPanel(null); }}><Pipette size={17} /><span>Pick</span></button>
         <button type="button" className={`ce-tool-btn ${panel === 'layers' ? 'is-active' : ''}`} onClick={() => setPanel(panel === 'layers' ? null : 'layers')}><Layers size={17} /><span>Layers</span></button>
         <button type="button" className={`ce-tool-btn ${panel === 'page' ? 'is-active' : ''}`} onClick={() => setPanel(panel === 'page' ? null : 'page')}><Type size={17} /><span>Page</span></button>
@@ -1073,7 +1257,7 @@ export function DiaryCanvasEditor({ initial, fallbackImage, title, customFonts =
                   ))}
                 </div>
                 <button type="button" className="btn btn-ghost btn-sm" onClick={clearLayer} disabled={active.objects.length === 0}><Trash2 size={14} /> Clear layer</button>
-                {selectedId && (
+                                 {selectedIds.length > 0 && (
                   <>
                     <button type="button" className="btn btn-ghost btn-sm" onClick={duplicateSelected}>Copy</button>
                     <button type="button" className="btn btn-danger-ghost btn-sm" onClick={deleteSelected}>Delete mark</button>
@@ -1152,7 +1336,7 @@ export function DiaryCanvasEditor({ initial, fallbackImage, title, customFonts =
                       <button
                         type="button"
                         className="ce-layer-name"
-                        onClick={() => { mutateDoc((d) => { d.activeLayerId = layer.id; }); setSelectedId(null); }}
+                        onClick={() => { mutateDoc((d) => { d.activeLayerId = layer.id; }); setSelectedIds([]); }}
                         onDoubleClick={() => {
                           const name = window.prompt('Layer name', layer.name);
                           if (name && name.trim()) mutateDoc((d) => { const l = d.layers.find((x) => x.id === layer.id); if (l) l.name = name.trim().slice(0, 40); });

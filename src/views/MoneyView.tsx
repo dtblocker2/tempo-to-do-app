@@ -4,6 +4,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Download,
   IndianRupee,
   Pencil,
   PiggyBank,
@@ -18,6 +19,7 @@ import {
 import type { TransactionType, WishItem } from '../types';
 import { dateKey, parseKey, prettyDay } from '../lib/date';
 import { useStore } from '../lib/store';
+import { downloadFile } from '../lib/theme';
 
 const EXPENSE_CATEGORIES = ['Food', 'Housing', 'Transport', 'Bills', 'Shopping', 'Learning', 'Health', 'Fun', 'Other'];
 const INCOME_CATEGORIES = ['Salary', 'Freelance', 'Gift', 'Other'];
@@ -36,6 +38,9 @@ const CATEGORY_COLORS: Record<string, string> = {
   Other: '#64748b',
 };
 
+const WISH_ICONS = ['🎯', '🎁', '✈️', '💻', '📱', '🎧', '📚', '🚲', '🏠', '🎸', '📷', '🏋️', '🎮', '👗', '💍', '🐾', '🌱', '☕', '🛒', '💰'];
+const WISH_COLORS = ['#4f6ef7', '#ef7a6b', '#0e9f76', '#8b5cf6', '#d98a12', '#db4b8a', '#0ea5b7', '#64748b', '#e5534b', '#16a34a'];
+
 const formatMoney = (value: number): string =>
   new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
 
@@ -45,12 +50,14 @@ const parseAmount = (raw: string): number => {
 };
 
 function WishCard({ wish }: { wish: WishItem }) {
-  const { allocateToWish, updateWish, deleteWish, notify } = useStore();
+  const { allocateToWish, updateWish, deleteWish, addTransaction, notify } = useStore();
   const [amount, setAmount] = useState('');
   const [editing, setEditing] = useState(false);
   const [nameDraft, setNameDraft] = useState(wish.name);
   const [targetDraft, setTargetDraft] = useState(String(wish.target));
   const [noteDraft, setNoteDraft] = useState(wish.note ?? '');
+  const [iconDraft, setIconDraft] = useState(wish.icon ?? '');
+  const [colorDraft, setColorDraft] = useState(wish.color);
 
   const pct = wish.target > 0 ? Math.min(100, Math.round((wish.saved / wish.target) * 100)) : 0;
   const remaining = Math.max(0, wish.target - wish.saved);
@@ -74,7 +81,7 @@ function WishCard({ wish }: { wish: WishItem }) {
     e.preventDefault();
     const target = parseAmount(targetDraft);
     if (!nameDraft.trim() || target <= 0) return;
-    updateWish(wish.id, { name: nameDraft.trim(), target, note: noteDraft.trim() });
+    updateWish(wish.id, { name: nameDraft.trim(), target, note: noteDraft.trim(), icon: iconDraft || undefined, color: colorDraft });
     setEditing(false);
     notify('Wish updated', 'success');
   };
@@ -83,17 +90,37 @@ function WishCard({ wish }: { wish: WishItem }) {
     setNameDraft(wish.name);
     setTargetDraft(String(wish.target));
     setNoteDraft(wish.note ?? '');
+    setIconDraft(wish.icon ?? '');
+    setColorDraft(wish.color);
     setEditing(true);
   };
 
   return (
-    <article className={`wish-card ${funded ? 'is-funded' : ''}`} style={{ '--wish-color': wish.color } as React.CSSProperties}>
+    <article className={`wish-card ${funded ? 'is-funded' : ''}`} style={{ '--wish-color': wish.color, background: `linear-gradient(150deg, color-mix(in srgb, ${wish.color} 12%, var(--surface)), var(--surface) 78%)` } as React.CSSProperties}>
       {editing ? (
         <form className="wish-edit-form" onSubmit={saveEdit}>
           <input className="field" value={nameDraft} onChange={(e) => setNameDraft(e.target.value)} placeholder="What do you want?" aria-label="Wish name" autoFocus />
           <div className="wish-edit-row">
             <label><span>Target</span><input className="field" type="number" min="1" step="1" value={targetDraft} onChange={(e) => setTargetDraft(e.target.value)} aria-label="Wish target" /></label>
             <label><span>Note</span><input className="field" value={noteDraft} onChange={(e) => setNoteDraft(e.target.value)} placeholder="Optional note" aria-label="Wish note" /></label>
+          </div>
+          <div className="wish-custom-row">
+            <span>Icon</span>
+            <div className="wish-icon-picker">
+              <button type="button" className={`wish-icon-opt ${iconDraft === '' ? 'is-active' : ''}`} onClick={() => setIconDraft('')} title="Default icon"><Target size={14} /></button>
+              {WISH_ICONS.map((ic) => (
+                <button key={ic} type="button" className={`wish-icon-opt ${iconDraft === ic ? 'is-active' : ''}`} onClick={() => setIconDraft(ic)} title={ic}>{ic}</button>
+              ))}
+            </div>
+          </div>
+          <div className="wish-custom-row">
+            <span>Colour</span>
+            <div className="wish-color-picker">
+              {WISH_COLORS.map((c) => (
+                <button key={c} type="button" className={`wish-color-opt ${colorDraft === c ? 'is-active' : ''}`} style={{ background: c }} onClick={() => setColorDraft(c)} aria-label={`Colour ${c}`} />
+              ))}
+              <input type="color" className="wish-color-input" value={colorDraft} onChange={(e) => setColorDraft(e.target.value)} aria-label="Custom wish colour" />
+            </div>
           </div>
           <div className="wish-edit-actions">
             <button type="submit" className="btn btn-primary btn-sm" disabled={!nameDraft.trim() || parseAmount(targetDraft) <= 0}>Save</button>
@@ -103,7 +130,7 @@ function WishCard({ wish }: { wish: WishItem }) {
       ) : (
         <>
           <div className="wish-head">
-            <span className="wish-icon"><Target size={16} /></span>
+            <span className="wish-icon">{wish.icon ? <span className="wish-emoji">{wish.icon}</span> : <Target size={16} />}</span>
             <div className="wish-title">
               <strong>{wish.name}</strong>
               {wish.note && <span>{wish.note}</span>}
@@ -122,6 +149,18 @@ function WishCard({ wish }: { wish: WishItem }) {
           <div className="wish-bar"><i style={{ width: `${pct}%` }} /></div>
           <div className="wish-meta">
             {funded ? <span className="wish-ready"><Check size={13} /> Ready to buy</span> : <span>{formatMoney(remaining)} left to save</span>}
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm wish-to-expense"
+              onClick={() => {
+                if (!window.confirm(`Add ${formatMoney(wish.target)} to this month’s expenses for “${wish.name}”?`)) return;
+                addTransaction({ type: 'expense', amount: wish.target, category: 'Shopping', date: dateKey(), note: `Wishlist: ${wish.name}` });
+                notify(`“${wish.name}” added to expenses`, 'success');
+              }}
+              title="Turn this wish into a planned expense"
+            >
+              <IndianRupee size={12} /> Log as expense
+            </button>
           </div>
 
           <form className="wish-save-form" onSubmit={allot}>
@@ -149,7 +188,7 @@ function WishCard({ wish }: { wish: WishItem }) {
 }
 
 export function MoneyView() {
-  const { data, addTransaction, deleteTransaction, addWish } = useStore();
+  const { data, addTransaction, deleteTransaction, addWish, updateBudgets, notify } = useStore();
   const today = dateKey();
   const now = parseKey(today);
   const [monthOffset, setMonthOffset] = useState(0);
@@ -166,6 +205,8 @@ export function MoneyView() {
   const [wishName, setWishName] = useState('');
   const [wishTarget, setWishTarget] = useState('');
   const [wishNote, setWishNote] = useState('');
+  const [wishIcon, setWishIcon] = useState('');
+  const [wishColor, setWishColor] = useState(WISH_COLORS[0]);
 
   const viewMonth = new Date(now.getFullYear(), now.getMonth() + monthOffset, 1);
   const monthPrefix = `${viewMonth.getFullYear()}-${String(viewMonth.getMonth() + 1).padStart(2, '0')}`;
@@ -195,7 +236,50 @@ export function MoneyView() {
   const wishTotalTarget = data.wishlist.reduce((sum, w) => sum + w.target, 0);
   const freeBalance = balance - wishTotalSaved;
 
+  // Money flow for the selected month: start with the balance from before this month.
+  const monthFlow = useMemo(() => {
+    const opening = transactions
+      .filter((t) => t.date < `${monthPrefix}-01`)
+      .reduce((sum, t) => sum + (t.type === 'income' ? t.amount : -t.amount), 0);
+    const ordered = [...monthTx].sort((a, b) => a.date.localeCompare(b.date) || a.createdAt.localeCompare(b.createdAt));
+    const points: { label: string; value: number; kind: 'start' | TransactionType }[] = [{ label: 'Start', value: opening, kind: 'start' }];
+    let running = opening;
+    ordered.forEach((t, i) => {
+      running += t.type === 'income' ? t.amount : -t.amount;
+      points.push({ label: String(i + 1), value: running, kind: t.type });
+    });
+    return points;
+  }, [transactions, monthTx, monthPrefix]);
+  const flowValues = monthFlow.map((p) => p.value);
+  const flowMin = Math.min(...flowValues);
+  const flowMax = Math.max(...flowValues);
+  const flowPad = Math.max(1, (flowMax - flowMin) * 0.12 || Math.abs(flowMax) * 0.1);
+  const flowLow = flowMin - flowPad;
+  const flowHigh = flowMax + flowPad;
+  const flowW = 320;
+  const flowH = 150;
+  const flowLeft = 42;
+  const flowRight = flowW - 10;
+  const flowTop = 12;
+  const flowBottom = flowH - 28;
+  const flowX = (i: number) => (monthFlow.length <= 1 ? (flowLeft + flowRight) / 2 : flowLeft + (i / (monthFlow.length - 1)) * (flowRight - flowLeft));
+  const flowY = (v: number) => flowBottom - ((v - flowLow) / Math.max(1, flowHigh - flowLow)) * (flowBottom - flowTop);
+  const flowLine = monthFlow.map((p, i) => `${flowX(i).toFixed(1)},${flowY(p.value).toFixed(1)}`).join(' ');
+  const flowArea = `${flowX(0).toFixed(1)},${flowBottom} ${flowLine} ${flowX(monthFlow.length - 1).toFixed(1)},${flowBottom}`;
+  const compactMoney = (v: number) => (Math.abs(v) >= 100000 ? `₹${(v / 100000).toFixed(1)}L` : Math.abs(v) >= 1000 ? `₹${(v / 1000).toFixed(1)}k` : `₹${Math.round(v)}`);
+  const flowGrid = [0, 0.5, 1].map((f) => flowLow + (flowHigh - flowLow) * f);
+
   const shiftMonth = (delta: number) => setMonthOffset((cur) => Math.min(0, cur + delta));
+
+  const exportCsv = () => {
+    const rows: string[][] = [['Date', 'Type', 'Category', 'Amount', 'Note']];
+    [...transactions]
+      .sort((a, b) => a.date.localeCompare(b.date) || a.createdAt.localeCompare(b.createdAt))
+      .forEach((t) => rows.push([t.date, t.type, t.category, String(t.amount), t.note]));
+    const csv = rows.map((row) => row.map((cell) => `"${cell.replace(/"/g, '""')}"`).join(',')).join('\n');
+    downloadFile(`tempo-money-${today}.csv`, csv, 'text/csv');
+    notify('Money records exported as a CSV sheet', 'success');
+  };
 
   const openTxForm = () => {
     setTxOpen((v) => !v);
@@ -235,10 +319,12 @@ export function MoneyView() {
     e.preventDefault();
     const target = parseAmount(wishTarget);
     if (!wishName.trim() || target <= 0) return;
-    addWish({ name: wishName.trim(), target, saved: 0, note: wishNote.trim() });
+    addWish({ name: wishName.trim(), target, saved: 0, note: wishNote.trim(), icon: wishIcon || undefined, color: wishColor });
     setWishName('');
     setWishTarget('');
     setWishNote('');
+    setWishIcon('');
+    setWishColor(WISH_COLORS[0]);
     setWishOpen(false);
   };
 
@@ -250,6 +336,7 @@ export function MoneyView() {
             <h1 className="page-title">Money</h1>
           </div>
           <div className="page-head-actions">
+            <button className="btn btn-ghost btn-sm" onClick={exportCsv} title="Export money records as a spreadsheet (CSV)"><Download size={15} /> Export CSV</button>
             <button className="btn btn-primary" onClick={openTxForm}><Plus size={16} /> Add transaction</button>
           </div>
         </div>
@@ -302,6 +389,51 @@ export function MoneyView() {
 
         <div className="money-layout">
           <div className="money-main">
+            <section className="panel money-flow-panel">
+              <div className="money-panel-head">
+                <div>
+                  <h3>Money graph</h3>
+                  <p>{monthLabel} · balance after each transaction · starts at {formatMoney(monthFlow[0]?.value ?? 0)} from last month</p>
+                </div>
+                <span className={`money-flow-change ${(monthFlow[monthFlow.length - 1]?.value ?? 0) >= (monthFlow[0]?.value ?? 0) ? 'is-up' : 'is-down'}`}>
+                  {(monthFlow[monthFlow.length - 1]?.value ?? 0) - (monthFlow[0]?.value ?? 0) >= 0 ? '+' : '−'}{formatMoney(Math.abs((monthFlow[monthFlow.length - 1]?.value ?? 0) - (monthFlow[0]?.value ?? 0)))}
+                </span>
+              </div>
+              <div className="money-flow-chart">
+                <svg viewBox={`0 0 ${flowW} ${flowH}`} role="img" aria-label={`Balance through ${monthLabel} by transaction number`}>
+                  <defs>
+                    <linearGradient id="moneyFlowFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.26" />
+                      <stop offset="100%" stopColor="var(--accent)" stopOpacity="0" />
+                    </linearGradient>
+                  </defs>
+                  {flowGrid.map((v) => (
+                    <g key={v}>
+                      <line x1={flowLeft} x2={flowRight} y1={flowY(v)} y2={flowY(v)} stroke="var(--border)" strokeDasharray="3 4" />
+                      <text x={flowLeft - 5} y={flowY(v) + 3} textAnchor="end" className="money-flow-axis-label">{compactMoney(v)}</text>
+                    </g>
+                  ))}
+                  <polygon points={flowArea} fill="url(#moneyFlowFill)" />
+                  <polyline points={flowLine} fill="none" stroke="var(--accent)" strokeWidth="2.4" strokeLinejoin="round" strokeLinecap="round" />
+                  {monthFlow.map((p, i) => (
+                    <g key={`${p.label}-${i}`}>
+                      <circle cx={flowX(i)} cy={flowY(p.value)} r={p.kind === 'start' ? 3.2 : 2.6} fill={p.kind === 'expense' ? '#e5733f' : p.kind === 'income' ? '#0e9f76' : 'var(--accent)'}>
+                        <title>{`${p.label === 'Start' ? 'Start of month' : `Transaction ${p.label}`}: ${formatMoney(p.value)}`}</title>
+                      </circle>
+                      {(monthFlow.length <= 12 || i === 0 || i === monthFlow.length - 1 || i % Math.ceil(monthFlow.length / 10) === 0) && (
+                        <text x={flowX(i)} y={flowH - 8} textAnchor="middle" className="money-flow-axis-label">{p.label}</text>
+                      )}
+                    </g>
+                  ))}
+                </svg>
+              </div>
+              <div className="money-flow-legend">
+                <span><i style={{ background: 'var(--accent)' }} /> Start = money left from last month</span>
+                <span><i style={{ background: '#0e9f76' }} /> Income</span>
+                <span><i style={{ background: '#e5733f' }} /> Expense</span>
+              </div>
+            </section>
+
             <section className="panel money-tx-panel">
               <div className="money-panel-head">
                 <div>
@@ -379,6 +511,49 @@ export function MoneyView() {
               )}
             </section>
 
+            <section className="panel money-budget-panel">
+              <div className="money-panel-head">
+                <div>
+                  <h3>Monthly budgets</h3>
+                  <p>Set a spending limit for each category. Bars turn red when you pass the limit.</p>
+                </div>
+              </div>
+              <div className="budget-list">
+                {EXPENSE_CATEGORIES.map((cat) => {
+                  const limit = data.budgets?.[cat] ?? 0;
+                  const spent = categoryStats.find((c) => c.category === cat)?.amount ?? 0;
+                  const pct = limit > 0 ? Math.min(100, Math.round((spent / limit) * 100)) : 0;
+                  const over = limit > 0 && spent > limit;
+                  return (
+                    <div key={cat} className={`budget-row ${over ? 'is-over' : ''} ${limit > 0 ? 'has-limit' : ''}`}>
+                      <div className="budget-top">
+                        <strong><i style={{ background: CATEGORY_COLORS[cat] ?? '#64748b' }} />{cat}</strong>
+                        <span>{formatMoney(spent)}{limit > 0 ? ` of ${formatMoney(limit)}` : ''}</span>
+                      </div>
+                      {limit > 0 && <div className="budget-bar"><i style={{ width: `${Math.max(3, pct)}%`, background: over ? '#e5534b' : CATEGORY_COLORS[cat] ?? '#64748b' }} /></div>}
+                      {over && <em className="budget-over">Over by {formatMoney(spent - limit)}</em>}
+                      <label className="budget-input">
+                        <span>Limit</span>
+                        <input
+                          className="field"
+                          type="number"
+                          min="0"
+                          step="1"
+                          value={limit > 0 ? limit : ''}
+                          placeholder="No limit"
+                          aria-label={`Monthly budget for ${cat}`}
+                          onChange={(e) => {
+                            const value = Number(e.target.value);
+                            updateBudgets({ [cat]: Number.isFinite(value) && value > 0 ? Math.round(value * 100) / 100 : 0 });
+                          }}
+                        />
+                      </label>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+
             <section className="panel money-cat-panel">
               <div className="money-panel-head">
                 <div>
@@ -424,6 +599,24 @@ export function MoneyView() {
                   <div className="wish-edit-row">
                     <label><span>Target</span><input className="field" type="number" min="1" step="1" value={wishTarget} onChange={(e) => setWishTarget(e.target.value)} placeholder="0" aria-label="New wish target" /></label>
                     <label><span>Note</span><input className="field" value={wishNote} onChange={(e) => setWishNote(e.target.value)} placeholder="Optional note" aria-label="New wish note" /></label>
+                  </div>
+                  <div className="wish-custom-row">
+                    <span>Icon</span>
+                    <div className="wish-icon-picker">
+                      <button type="button" className={`wish-icon-opt ${wishIcon === '' ? 'is-active' : ''}`} onClick={() => setWishIcon('')} title="Default icon"><Target size={14} /></button>
+                      {WISH_ICONS.map((ic) => (
+                        <button key={ic} type="button" className={`wish-icon-opt ${wishIcon === ic ? 'is-active' : ''}`} onClick={() => setWishIcon(ic)} title={ic}>{ic}</button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="wish-custom-row">
+                    <span>Colour</span>
+                    <div className="wish-color-picker">
+                      {WISH_COLORS.map((c) => (
+                        <button key={c} type="button" className={`wish-color-opt ${wishColor === c ? 'is-active' : ''}`} style={{ background: c }} onClick={() => setWishColor(c)} aria-label={`Colour ${c}`} />
+                      ))}
+                      <input type="color" className="wish-color-input" value={wishColor} onChange={(e) => setWishColor(e.target.value)} aria-label="Custom wish colour" />
+                    </div>
                   </div>
                   <div className="wish-edit-actions">
                     <button type="submit" className="btn btn-primary btn-sm" disabled={!wishName.trim() || parseAmount(wishTarget) <= 0}>Add wish</button>

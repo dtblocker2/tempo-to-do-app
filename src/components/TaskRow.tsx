@@ -27,12 +27,18 @@ interface TaskRowProps {
   draggable?: boolean;
   onDragStart?: (e: DragEvent<HTMLDivElement>) => void;
   onDragEnd?: (e: DragEvent<HTMLDivElement>) => void;
+  onDragOver?: (e: DragEvent<HTMLDivElement>) => void;
+  onDrop?: (e: DragEvent<HTMLDivElement>) => void;
   className?: string;
+  /** Show a selection box instead of opening the task. */
+  selectable?: boolean;
+  selected?: boolean;
+  onToggleSelect?: (id: string) => void;
 }
 
 const NEXT_PRIORITY: Record<Priority, Priority> = { none: 'low', low: 'medium', medium: 'high', high: 'none' };
 
-export function TaskRow({ task, showList = true, draggable = false, onDragStart, onDragEnd, className = '' }: TaskRowProps) {
+export function TaskRow({ task, showList = true, draggable = false, onDragStart, onDragEnd, onDragOver, onDrop, className = '', selectable = false, selected = false, onToggleSelect }: TaskRowProps) {
   const { data, toggleTask, updateTask, markTaskWontDo } = useStore();
   const { openTask } = useUi();
   const list = data.lists.find((l) => l.id === task.listId);
@@ -84,7 +90,7 @@ export function TaskRow({ task, showList = true, draggable = false, onDragStart,
 
   return (
               <div
-      className={`task-row ${task.completed ? 'is-completed' : ''} ${task.wontDo ? 'is-wontdo' : ''} ${className}`}
+      className={`task-row ${task.completed ? 'is-completed' : ''} ${task.wontDo ? 'is-wontdo' : ''} ${selectable ? 'is-selecting' : ''} ${selected ? 'is-selected' : ''} ${className}`}
       style={{ borderLeft: `3px solid ${list?.color ?? '#64748b'}` }}
       role="button"
       tabIndex={0}
@@ -93,6 +99,12 @@ export function TaskRow({ task, showList = true, draggable = false, onDragStart,
           longPressed.current = false;
           e.preventDefault();
           e.stopPropagation();
+          return;
+        }
+        if (selectable) {
+          e.preventDefault();
+          e.stopPropagation();
+          onToggleSelect?.(task.id);
           return;
         }
         openTask(task.id);
@@ -111,8 +123,21 @@ export function TaskRow({ task, showList = true, draggable = false, onDragStart,
       draggable={draggable}
       onDragStart={onDragStart}
       onDragEnd={onDragEnd}
+      onDragOver={onDragOver}
+      onDrop={onDrop}
     >
-      {sheetOpen && <TaskActionsSheet task={task} onClose={() => setSheetOpen(false)} />}
+      {sheetOpen && !selectable && <TaskActionsSheet task={task} onClose={() => setSheetOpen(false)} />}
+      {selectable && (
+        <button
+          type="button"
+          className={`task-select-box ${selected ? 'is-selected' : ''}`}
+          onClick={(e) => { e.stopPropagation(); onToggleSelect?.(task.id); }}
+          aria-label={selected ? `Unselect “${task.title}”` : `Select “${task.title}”`}
+          aria-pressed={selected}
+        >
+          {selected && <Check size={13} strokeWidth={3.2} />}
+        </button>
+      )}
       <button
         className={`task-check ${task.completed ? 'is-checked' : ''} ${task.wontDo ? 'is-wontdo' : ''}`}
         onClick={(e) => {

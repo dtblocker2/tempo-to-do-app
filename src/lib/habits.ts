@@ -1,4 +1,4 @@
-import { addDays, endOfMonth, endOfWeek, endOfYear, startOfMonth, startOfWeek, startOfYear } from 'date-fns';
+import { addDays, addMonths, addWeeks, endOfMonth, endOfWeek, endOfYear, startOfMonth, startOfWeek, startOfYear } from 'date-fns';
 import type { Habit, HabitKind, HabitPeriod } from '../types';
 import { addDaysKey, dateKey, parseKey } from './date';
 
@@ -21,7 +21,7 @@ export const habitStartKey = (habit: Habit): string => dateKey(new Date(habit.cr
 
 export const habitsOnDay = (habits: Habit[], key: string): Habit[] => {
   const dow = parseKey(key).getDay();
-  return habits.filter((h) => key >= habitStartKey(h) && (isGoal(h) || h.schedule.includes(dow)));
+  return habits.filter((h) => !h.paused && key >= habitStartKey(h) && (isGoal(h) || h.schedule.includes(dow)));
 };
 
 /** Raw numeric value stored for a day (minutes, count, or 0/1). */
@@ -106,6 +106,58 @@ export function goalProgress(habit: Habit, today: string): { done: number; targe
     guard += 1;
   }
   return { done, target: goalTarget(habit), from, to };
+}
+
+export interface GoalHistoryPoint {
+  from: string;
+  to: string;
+  label: string;
+  done: number;
+  target: number;
+  pct: number;
+  current: boolean;
+}
+
+/** Recent periods for a weekly, monthly or yearly goal, oldest first. */
+export function goalHistory(habit: Habit, today: string, count: number): GoalHistoryPoint[] {
+  const period = habitPeriod(habit);
+  const base = parseKey(today);
+  const target = goalTarget(habit);
+  const startKey = habitStartKey(habit);
+  const points: GoalHistoryPoint[] = [];
+  for (let i = count - 1; i >= 0; i -= 1) {
+    let fromDate: Date;
+    let toDate: Date;
+    let label = '';
+    if (period === 'weekly') {
+      const anchor = addDays(base, -7 * i);
+      fromDate = startOfWeek(anchor, { weekStartsOn: 1 });
+      toDate = endOfWeek(anchor, { weekStartsOn: 1 });
+      label = `${fromDate.getDate()} ${fromDate.toLocaleString('en-US', { month: 'short' })}`;
+    } else if (period === 'monthly') {
+      const anchor = addMonths(base, -i);
+      fromDate = startOfMonth(anchor);
+      toDate = endOfMonth(anchor);
+      label = fromDate.toLocaleString('en-US', { month: 'short' });
+    } else {
+      const anchor = new Date(base.getFullYear() - i, 0, 1);
+      fromDate = startOfYear(anchor);
+      toDate = endOfYear(anchor);
+      label = String(fromDate.getFullYear());
+    }
+    const from = dateKey(fromDate);
+    const to = dateKey(toDate);
+    const fromClamped = startKey > from ? startKey : from;
+    const toClamped = to > today ? today : to;
+    let done = 0;
+    if (fromClamped <= toClamped) {
+      for (const key of eachDayKey(fromClamped, toClamped)) {
+        if (isGoalLogged(habit, key)) done += 1;
+      }
+    }
+    points.push({ from, to, label, done, target, pct: target > 0 ? Math.min(100, Math.round((done / target) * 100)) : 0, current: i === 0 });
+  }
+  return points;
 }
 
 /** Current streak of done days for a daily habit. A default-done habit stops at its creation date. */

@@ -26,6 +26,8 @@ export interface Attachment {
   name: string;
   type: string;
   dataUrl: string;
+  /** Small preview image for fast display. */
+  thumb?: string;
 }
 
 export interface Comment {
@@ -70,6 +72,8 @@ export interface Task {
   repeat: Repeat;
   /** For repeating tasks: every N days, weeks, months or years. Default 1. */
   repeatEvery?: number;
+  /** For weekly repeat rules: weekday numbers, 0 = Sunday … 6 = Saturday. Examples: [1] for every Monday. */
+  repeatDays?: number[];
   /** Original repeat date, kept when one occurrence is moved to another day. */
   repeatAnchorDate?: string;
   constantReminder: boolean;
@@ -132,6 +136,19 @@ export interface Habit {
   unit?: string;
   /** 'daily' is a habit. weekly / monthly / yearly are goals. */
   period?: HabitPeriod;
+  /** Short note for a day, keyed by date (YYYY-MM-DD). */
+  notes?: Record<string, string>;
+  /** Paused habits stay in history but leave the daily list until resumed. */
+  paused?: boolean;
+}
+
+export interface TaskHistoryEntry {
+  id: string;
+  taskId: string;
+  title: string;
+  action: 'completed' | 'reopened' | 'wontdo' | 'moved' | 'skipped';
+  detail?: string;
+  at: string;
 }
 
 export type CountdownStyle = 'gradient' | 'glass' | 'solid' | 'minimal';
@@ -243,6 +260,8 @@ export interface WishItem {
   target: number;
   saved: number;
   color: string;
+  /** Emoji or short symbol shown on the wish card. */
+  icon?: string;
   note?: string;
   createdAt: string;
 }
@@ -403,6 +422,12 @@ export interface DiaryEntry {
   /** Files attached to this entry (audio, video, PDF, documents, etc.). */
   attachments?: Attachment[];
   background?: string;
+  /** Solid background colour of the page, like a Keep note. */
+  bgColor?: string;
+  /** Labels used to filter entries. */
+  tags?: string[];
+  /** Private entries need the app PIN before they open. */
+  locked?: boolean;
   /** Flattened preview of the drawing as a PNG data URL (also used for old drawings). */
   drawing?: string;
   createdAt: string;
@@ -463,12 +488,19 @@ export interface Settings {
   timerSound: string;
   /** Turn Do Not Disturb on while a focus session runs. */
   dndOnFocus?: boolean;
+  /** Show seconds in the full screen timer. */
+  showSeconds?: boolean;
   /** Default reminder sound. Lists can override it. */
   reminderSound: string;
   timeline: TimelineLayers;
   showTaskDetails: boolean;
   /** Hide completed tasks from calendar timelines. */
   hideCompletedInTimeline?: boolean;
+  /** Active hours for the timeline, as HH:MM. */
+  activeStart?: string;
+  activeEnd?: string;
+  /** Hide hours outside the active range on time grids. */
+  collapseInactive?: boolean;
   widgetTheme: WidgetTheme;
   widgetDye: WidgetDye;
 }
@@ -512,6 +544,10 @@ export interface AppData {
   currentUserId: string;
   settings: Settings;
   profile?: Profile;
+  /** Recent task actions: completed, skipped, moved and won't do. */
+  taskHistory?: TaskHistoryEntry[];
+  /** Monthly spending limit by expense category. */
+  budgets?: Record<string, number>;
 }
 
 export type SmartId = 'today' | 'inbox' | 'next7' | 'all' | 'completed' | 'wontdo';
@@ -539,7 +575,7 @@ export type ViewMode = 'list' | 'board' | 'timeline';
 export type SettingsTab = 'appearance' | 'widgets' | 'timeline' | 'notifications' | 'integrations' | 'security' | 'data' | 'shortcuts';
 
 export type ModalState =
-  | { type: 'quickAdd'; defaults?: { listId?: string; dueDate?: string; text?: string } }
+  | { type: 'quickAdd'; defaults?: { listId?: string; dueDate?: string; dueTime?: string; text?: string } }
   | { type: 'list'; listId?: string }
   | { type: 'filter'; filterId?: string }
   | { type: 'habit'; habitId?: string }
