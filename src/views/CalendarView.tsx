@@ -4,6 +4,8 @@ import { CalendarDays, CalendarRange, Check, ChevronLeft, ChevronRight, Clock, L
 import type { Task } from '../types';
 import { addDaysKey, dateKey, monthMatrix, parseKey, prettyDay, prettyTime, shortDate } from '../lib/date';
 import { buildDayItems, clockLabel, formatMinLabel, type DayItem } from '../lib/layers';
+import { repeatOccurrenceOn } from '../lib/tasks';
+import { feedHealth } from '../lib/calendarSync';
 import { useStore } from '../lib/store';
 import { useUi } from '../lib/ui';
 import { EmptyState } from '../components/EmptyState';
@@ -31,6 +33,9 @@ interface TimelineDrag {
   startY: number;
   origStart: number;
   origDuration: number;
+  origDate: string;
+  /** Day column under the pointer while dragging across a multi-day grid. */
+  dayKey: string;
   deltaMin: number;
   moved: boolean;
 }
@@ -53,7 +58,7 @@ const formatDurationLabel = (min: number): string => (min >= 60 ? `${Math.floor(
 const hourLabel = (h: number): string => (h === 0 ? '12 AM' : h < 12 ? `${h} AM` : h === 12 ? '12 PM' : `${h - 12} PM`);
 
 const MODE_LABEL: Record<CalMode, string> = { month: 'Month', week: 'Week', '3day': '3 days', day: 'Day', agenda: 'Agenda' };
-const MODE_HINT: Record<CalMode, string> = { month: 'Full month grid', week: 'Seven day time grid', '3day': 'Three day time grid', day: 'One day, hour by hour', agenda: 'Next two weeks as a list' };
+const MODE_HINT: Record<CalMode, string> = { month: 'Full month grid', week: 'Seven day time grid', '3day': 'Always yesterday, today and tomorrow', day: 'One day, hour by hour', agenda: 'Next two weeks as a list' };
 const MODES: CalMode[] = ['month', 'week', '3day', 'day', 'agenda'];
 const MODE_ICON: Record<CalMode, ComponentType<{ size?: number }>> = { month: CalendarDays, week: CalendarRange, '3day': ColumnsIcon, day: Clock, agenda: List };
 function ColumnsIcon({ size = 16 }: { size?: number }) {
@@ -97,7 +102,7 @@ function layoutItems(items: DayItem[]): PlacedItem[] {
 const stripMarkdown = (text: string): string => text.replace(/[#>*`_$]/g, ' ').replace(/\s+/g, ' ').trim();
 
 export function CalendarView() {
-  const { data, updateTask, toggleTask, notify, syncAllCalendarFeeds, updateSettings } = useStore();
+  const { data, updateTask, toggleTask, toggleTaskOccurrence, notify, syncAllCalendarFeeds, updateSettings } = useStore();
   const { openTask, navigate, openModal } = useUi();
   const today = dateKey();
   const weekStartsOn = data.settings.weekStartsOn;
@@ -150,20 +155,35 @@ export function CalendarView() {
 
   const monthDays = monthMatrix(cursor.getFullYear(), cursor.getMonth(), weekStartsOn);
 
+  type CalOccurrence = { task: Task; date: string; index: number; projected: boolean };
   const byDay = useMemo(() => {
     const visibleKeys = new Set(monthDays.map((d) => dateKey(d)));
-    const map = new Map<string, Task[]>();
+    const map = new Map<string, CalOccurrence[]>();
     data.tasks.forEach((task) => {
-      if (!task.dueDate || !visibleKeys.has(task.dueDate)) return;
-      const bucket = map.get(task.dueDate) ?? [];
-      bucket.push(task);
-      map.set(task.dueDate, bucket);
+      if (!task.dueDate) return;
+      // Tasks marked as won't do stay off the calendar.
+      if (task.wontDo) return;
+      const activeRepeat = task.repeat !== 'none' && !task.completed && !task.wontDo;
+      visibleKeys.forEach((key) => {
+        let entry: CalOccurrence | null = null;
+        if (activeRepeat) {
+          const occ = repeatOccurrenceOn(task, key);
+          if (!occ) return;
+          entry = { task, date: occ.date, index: occ.index, projected: occ.date !== task.dueDate };
+        } else if (key === task.dueDate) {
+          entry = { task, date: task.dueDate, index: task.repeatIndex ?? 1, projected: false };
+        }
+        if (!entry) return;
+        const bucket = map.get(key) ?? [];
+        bucket.push(entry);
+        map.set(key, bucket);
+      });
     });
     map.forEach((list) => {
       list.sort((a, b) => {
-        if (a.completed !== b.completed) return a.completed ? 1 : -1;
-        const at = a.dueTime ?? '99:99';
-        const bt = b.dueTime ?? '99:99';
+        if (a.task.completed !== b.task.completed) return a.task.completed ? 1 : -1;
+        const at = a.task.dueTime ?? '99:99';
+        const bt = b.task.dueTime ?? '99:99';
         return at.localeCompare(bt);
       });
     });
@@ -172,9 +192,12 @@ export function CalendarView() {
 
   const weekStart = dateKey(startOfWeek(cursor, { weekStartsOn: weekStartsOn as 0 | 1 | 2 | 3 | 4 | 5 | 6 }));
   const weekDays = Array.from({ length: 7 }, (_, i) => addDaysKey(weekStart, i));
-  const threeDays = Array.from({ length: 3 }, (_, i) => addDaysKey(cursorKey, i));
+  // The 3 day view always shows yesterday, today and tomorrow around today.
+  const threeDays = [addDaysKey(today, -1), today, addDaysKey(today, 1)];
   const agendaDays = Array.from({ length: 14 }, (_, i) => addDaysKey(cursorKey, i));
   const gridDays = mode === 'week' ? weekDays : mode === '3day' ? threeDays : mode === 'day' ? [cursorKey] : [];  const weekdayLabels = weekDays.map((k) => format(parseKey(k), 'EEE'));
+
+  const feedsNeedingSync = data.calendarFeeds.filter((feed) => feedHealth(feed) !== 'ok').length;
 
   const rangeLabel =
     mode === 'month'
@@ -201,7 +224,7 @@ export function CalendarView() {
   const step = (dir: number) => {
     if (mode === 'month') setCursor((c) => addMonths(c, dir));
     else if (mode === 'week') setCursor((c) => addWeeks(c, dir));
-    else if (mode === '3day') setCursor((c) => addDays(c, dir * 3));
+    else if (mode === '3day') return; // The window stays on yesterday, today and tomorrow.
     else if (mode === 'day') setCursor((c) => addDays(c, dir));
     else setCursor((c) => addDays(c, dir * 7));
   };
@@ -269,7 +292,7 @@ export function CalendarView() {
 
   const openItem = (item: DayItem) => {
     if (item.kind === 'task' || item.kind === 'focus') {
-      if (item.taskId) openTask(item.taskId);
+      if (item.taskId) openTask(item.taskId, item.occurrenceDate ?? null);
       return;
     }
     if (item.kind === 'event' || item.kind === 'countdown') {
@@ -285,12 +308,15 @@ export function CalendarView() {
     e.stopPropagation();
     const start = clampNum(toMin(task.dueTime), 0, DAY_MIN - MIN_DURATION);
     const duration = clampNum(task.durationMin ?? DEFAULT_DURATION, MIN_DURATION, Math.min(MAX_DURATION, DAY_MIN - start));
+    const origDate = task.dueDate ?? '';
     const initial: TimelineDrag = {
       taskId: task.id,
       mode: dragMode,
       startY: e.clientY,
       origStart: start,
       origDuration: duration,
+      origDate,
+      dayKey: origDate,
       deltaMin: 0,
       moved: false,
     };
@@ -302,9 +328,19 @@ export function CalendarView() {
       if (!cur) return;
       const rawDelta = ((ev.clientY - cur.startY) / HOUR_H) * 60;
       const deltaMin = Math.round(rawDelta / SNAP_MIN) * SNAP_MIN;
-      const moved = cur.moved || Math.abs(ev.clientY - cur.startY) > 3;
-      if (deltaMin !== cur.deltaMin || moved !== cur.moved) {
-        const next = { ...cur, deltaMin, moved };
+      const moved = cur.moved || Math.abs(ev.clientY - cur.startY) > 3 || cur.dayKey !== cur.origDate;
+      // In the week and 3 day grids, find the day column under the pointer.
+      let dayKey = cur.dayKey;
+      if (cur.mode === 'move' && mode !== 'day') {
+        const cols = Array.from(scrollRef.current?.querySelectorAll('.tg-col') ?? []) as HTMLElement[];
+        const hit = cols.find((col) => {
+          const rect = col.getBoundingClientRect();
+          return ev.clientX >= rect.left && ev.clientX <= rect.right;
+        });
+        if (hit?.dataset.day) dayKey = hit.dataset.day;
+      }
+      if (deltaMin !== cur.deltaMin || moved !== cur.moved || dayKey !== cur.dayKey) {
+        const next = { ...cur, deltaMin, moved, dayKey };
         tlDragRef.current = next;
         setTlDrag(next);
       }
@@ -334,12 +370,22 @@ export function CalendarView() {
         start = clampNum(cur.origStart + cur.deltaMin, 0, DAY_MIN - duration);
       }
       const patch: Partial<Task> = {};
+      const dateChanged = cur.mode === 'move' && !!cur.dayKey && cur.dayKey !== cur.origDate;
       if (start !== cur.origStart) patch.dueTime = fmtMin(start);
       if (duration !== cur.origDuration) patch.durationMin = duration;
+      if (dateChanged) patch.dueDate = cur.dayKey;
       if (Object.keys(patch).length > 0) {
         const restore: Partial<Task> = { dueTime: fmtMin(cur.origStart), durationMin: cur.origDuration };
+        if (cur.origDate) restore.dueDate = cur.origDate;
         updateTask(cur.taskId, patch);
-        const label = cur.mode === 'resize' ? `Duration set to ${formatDurationLabel(duration)}` : cur.mode === 'start' ? `Start time set to ${prettyTime(fmtMin(start))}` : `Moved to ${prettyTime(fmtMin(start))}`;
+        const timeLabel = prettyTime(fmtMin(start));
+        const label = cur.mode === 'resize'
+          ? `Duration set to ${formatDurationLabel(duration)}`
+          : cur.mode === 'start'
+            ? `Start time set to ${timeLabel}`
+            : dateChanged
+              ? `Moved to ${prettyDay(cur.dayKey)} at ${timeLabel}`
+              : `Moved to ${timeLabel}`;
         notify(label, 'success', () => updateTask(cur.taskId, restore));
       }
     };
@@ -414,25 +460,27 @@ export function CalendarView() {
   });
 
   // Month view chips stay clean: no checkbox here. Checkboxes live in the time views.
-  const chip = (task: Task, compact = true) => {
+  type ChipOcc = { date: string; index: number; projected: boolean };
+  const chip = (task: Task, occ?: ChipOcc, compact = true) => {
     const list = listMap.get(task.listId);
     const color = list?.color ?? '#4f6ef7';
+    const projected = !!occ?.projected;
     return (
       <div
-        key={task.id}
-        className={`cal-chip ${task.completed ? 'is-done' : ''}`}
+        key={`${task.id}-${occ?.date ?? ''}`}
+        className={`cal-chip ${task.completed ? 'is-done' : ''} ${projected ? 'is-projected' : ''} ${list?.chore ? 'is-chore' : ''}`}
         style={{ background: `${color}17`, color: 'var(--text)', borderLeftColor: color }}
-        draggable
-        onDragStart={(e) => {
+        draggable={!projected}
+        onDragStart={projected ? undefined : (e) => {
           e.stopPropagation();
           e.dataTransfer.setData('text/plain', task.id);
           e.dataTransfer.effectAllowed = 'move';
         }}
         onClick={(e) => {
           e.stopPropagation();
-          openTask(task.id);
+          openTask(task.id, occ?.date ?? null);
         }}
-        title={`${task.title}${task.dueTime ? ` · ${prettyTime(task.dueTime)}` : ''}${task.durationMin ? ` · ${formatDurationLabel(task.durationMin)}` : ''}`}
+        title={`${list?.chore ? 'Chore · ' : ''}${task.title}${task.dueTime ? ` · ${prettyTime(task.dueTime)}` : ''}${task.durationMin ? ` · ${formatDurationLabel(task.durationMin)}` : ''}`}
       >
         {compact && <span className="cal-chip-time">{task.dueTime ? prettyTime(task.dueTime).replace(':00', '') : ''}</span>}
         <span className="cal-chip-title">{task.title}</span>
@@ -458,6 +506,9 @@ export function CalendarView() {
         start = clampNum(tlDrag.origStart + tlDrag.deltaMin, 0, DAY_MIN - duration);
       }
     }
+    // Labels show the whole task time, even on the piece after midnight.
+    const labelStart = dragging ? start : item.fullStart ?? start;
+    const labelDuration = dragging ? duration : item.fullDuration ?? duration;
     const visStart = useActiveWindow ? Math.max(start, viewStartMin) : start;
     const visEnd = useActiveWindow ? Math.min(start + duration, viewEndMin) : start + duration;
     if (visEnd <= visStart) return null;
@@ -465,7 +516,7 @@ export function CalendarView() {
     const compact = heightPx < 44;
     const veryShort = heightPx < 26;
     const activeDrag = dragging && tlDrag?.moved;
-    const canDrag = opts.draggable && item.kind === 'task' && !!task;
+    const canDrag = opts.draggable && item.kind === 'task' && !!task && !item.projected;
     const color = item.color;
     const priority = task?.priority ?? 'none';
     const hasNotes = !!task && task.notes.trim() !== '';
@@ -483,7 +534,7 @@ export function CalendarView() {
     return (
       <div
         key={item.id}
-        className={`tg-block kind-${item.kind} ${priorityClass} ${item.done ? 'is-done' : ''} ${compact ? 'is-compact' : ''} ${veryShort ? 'is-very-short' : ''} ${activeDrag ? 'is-dragging' : ''} ${item.conflict ? 'has-conflict' : ''}`}
+        className={`tg-block kind-${item.kind} ${priorityClass} ${item.done ? 'is-done' : ''} ${compact ? 'is-compact' : ''} ${veryShort ? 'is-very-short' : ''} ${activeDrag ? 'is-dragging' : ''} ${item.conflict ? 'has-conflict' : ''} ${item.chore ? 'is-chore' : ''}`}
         style={{
           top: ((visStart - viewStartMin) / 60) * HOUR_H,
           height: heightPx,
@@ -501,15 +552,15 @@ export function CalendarView() {
           if (suppressClickRef.current) return;
           openItem(item);
         }}
-        title={`${item.title} · ${clockLabel(start)} – ${clockLabel(start + duration)} · ${formatMinLabel(duration)}${item.conflict ? '. Overlaps another item.' : ''}${canDrag ? '. Drag to move. Hold and drag the top edge to change the start time. Pull the bottom edge to change the duration.' : ''}`}
+        title={`${item.title} · ${clockLabel(labelStart)} – ${clockLabel(labelStart + labelDuration)} · ${formatMinLabel(labelDuration)}${item.conflict ? '. Overlaps another item.' : ''}${canDrag ? `. Drag to move${mode === 'week' || mode === '3day' ? ' to another day or time' : ''}. Hold and drag the top edge to change the start time. Pull the bottom edge to change the duration.` : ''}`}
       >
-        {veryShort && <span className="tg-block-hovername">{item.title} · {clockLabel(start)}–{clockLabel(start + duration)}</span>}
+        {veryShort && <span className="tg-block-hovername">{item.title} · {clockLabel(labelStart)}–{clockLabel(labelStart + labelDuration)}</span>}
         <div className="tg-block-main">
           <div className="tg-block-title-row">
             {item.kind === 'task' && task && (
               <button
                 className={`tg-block-check ${task.completed ? 'is-checked' : ''}`}
-                onClick={(e) => { e.stopPropagation(); toggleTask(task.id); }}
+                onClick={(e) => { e.stopPropagation(); if (item.occurrenceDate) toggleTaskOccurrence(task.id, item.occurrenceDate, item.occurrenceIndex); else toggleTask(task.id); }}
                 aria-label={task.completed ? `Mark “${task.title}” as active` : `Complete “${task.title}”`}
                 aria-pressed={task.completed}
               >
@@ -517,6 +568,7 @@ export function CalendarView() {
               </button>
             )}
             {!veryShort && <strong>{item.title}</strong>}
+            {item.chore && <span className="chore-tag">Chore</span>}
             {item.conflict && (
               <span className="tg-conflict-mark" title="Overlaps another item">
                 <AlertTriangle size={11} />
@@ -530,7 +582,7 @@ export function CalendarView() {
             )}
           </div>
           {!veryShort && (
-            <span className="tg-block-time">{clockLabel(start)} – {clockLabel(start + duration)}{!compact ? ` · ${formatMinLabel(duration)}` : ''}</span>
+            <span className="tg-block-time">{clockLabel(labelStart)} – {clockLabel(labelStart + labelDuration)}{!compact ? ` · ${formatMinLabel(labelDuration)}` : ''}</span>
           )}
           {showFullDetails && task && (
             <div className="tg-block-details">
@@ -573,16 +625,16 @@ export function CalendarView() {
           key={item.id}
           role="button"
           tabIndex={0}
-          className={`tg-chip kind-${item.kind} ${item.done ? 'is-done' : ''}`}
+          className={`tg-chip kind-${item.kind} ${item.done ? 'is-done' : ''} ${item.chore ? 'is-chore' : ''}`}
           style={{ borderLeftColor: item.color, background: `${item.color}14`, '--bar-color': item.color } as CSSProperties}
           onClick={(e) => { e.stopPropagation(); openItem(item); }}
           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openItem(item); } }}
-          title={`${item.title}${item.subtitle ? ` · ${item.subtitle}` : ''}`}
+          title={`${item.chore ? 'Chore · ' : ''}${item.title}${item.subtitle ? ` · ${item.subtitle}` : ''}`}
         >
           {task ? (
             <button
               className={`tg-block-check ${task.completed ? 'is-checked' : ''}`}
-              onClick={(e) => { e.stopPropagation(); toggleTask(task.id); }}
+              onClick={(e) => { e.stopPropagation(); if (item.occurrenceDate) toggleTaskOccurrence(task.id, item.occurrenceDate, item.occurrenceIndex); else toggleTask(task.id); }}
               aria-label={task.completed ? `Mark “${task.title}” as active` : `Complete “${task.title}”`}
               aria-pressed={task.completed}
             >
@@ -592,6 +644,7 @@ export function CalendarView() {
             <i style={{ background: item.color }} />
           )}
           <span>{item.title}</span>
+          {item.chore && <span className="chore-tag">Chore</span>}
         </div>
       );
     });
@@ -676,7 +729,7 @@ export function CalendarView() {
             {data.calendarFeeds.length > 0 && (
               <div className="cal-toolbar-right">
                 <button
-                  className="btn btn-ghost btn-sm"
+                  className={`btn btn-ghost btn-sm ${feedsNeedingSync > 0 ? 'cal-sync-warn' : ''}`}
                   onClick={async () => {
                     if (syncingCalendars) return;
                     setSyncingCalendars(true);
@@ -684,9 +737,15 @@ export function CalendarView() {
                     setSyncingCalendars(false);
                   }}
                   disabled={syncingCalendars}
+                  title={feedsNeedingSync > 0 ? 'Some calendar feeds are old or failed to sync' : 'Sync calendar feeds now'}
                 >
                   <RefreshCw size={15} className={syncingCalendars ? 'spin' : ''} /> {syncingCalendars ? 'Syncing…' : 'Sync calendars'}
                 </button>
+                {feedsNeedingSync > 0 && (
+                  <span className="cal-sync-note">
+                    {feedsNeedingSync === 1 ? '1 feed needs sync' : `${feedsNeedingSync} feeds need sync`}
+                  </span>
+                )}
               </div>
             )}
           </div>
@@ -718,7 +777,7 @@ export function CalendarView() {
                         {dayTasks.length > 0 && <span className="cal-more-dot" title={`${dayTasks.length} tasks`} />}
                       </div>
                       <div className="cal-cell-tasks">
-                        {dayTasks.slice(0, 3).map((task) => chip(task))}
+                        {dayTasks.slice(0, 3).map((entry) => chip(entry.task, entry))}
                         {dayTasks.length > 3 && <span className="cal-more">+{dayTasks.length - 3} more</span>}
                       </div>
                     </div>
@@ -731,9 +790,13 @@ export function CalendarView() {
           {(mode === 'week' || mode === '3day' || mode === 'day') && (
             <div className={`tg-wrap ${mode === 'day' ? 'is-day-view' : ''} ${mode === 'week' || mode === '3day' ? 'is-multi' : ''}`}>
               <div className="cal-inline-nav">
-                <button className="icon-btn cal-arrow" onClick={() => step(-1)} aria-label="Previous"><ChevronLeft size={18} /></button>
-                <button className="btn btn-ghost btn-sm cal-today-btn" onClick={goToday}>Today</button>
-                <button className="icon-btn cal-arrow" onClick={() => step(1)} aria-label="Next"><ChevronRight size={18} /></button>
+                {mode !== '3day' && (
+                  <>
+                    <button className="icon-btn cal-arrow" onClick={() => step(-1)} aria-label="Previous"><ChevronLeft size={18} /></button>
+                    <button className="btn btn-ghost btn-sm cal-today-btn" onClick={goToday}>Today</button>
+                    <button className="icon-btn cal-arrow" onClick={() => step(1)} aria-label="Next"><ChevronRight size={18} /></button>
+                  </>
+                )}
                 <button className="btn btn-ghost btn-sm cal-today-btn" onClick={jumpToNow} title="Scroll to the current time">Now</button>
                 <span className="cal-inline-range">{rangeLabel}</span>
               </div>
@@ -761,7 +824,7 @@ export function CalendarView() {
                       return (
                         <div
                           key={item.id}
-                          className={`day-allday-item ${item.done ? 'is-done' : ''}`}
+                          className={`day-allday-item ${item.done ? 'is-done' : ''} ${item.chore ? 'is-chore' : ''}`}
                           style={{ borderLeftColor: item.color, '--bar-color': item.color } as CSSProperties}
                           onClick={() => openItem(item)}
                           role="button"
@@ -770,16 +833,17 @@ export function CalendarView() {
                         >
                           <div className="day-allday-head">
                             {item.kind === 'task' && task && (
-                              <button
-                                className={`tg-block-check ${task.completed ? 'is-checked' : ''}`}
-                                onClick={(e) => { e.stopPropagation(); toggleTask(task.id); }}
-                                aria-label={task.completed ? `Mark “${task.title}” as active` : `Complete “${task.title}”`}
-                                aria-pressed={task.completed}
-                              >
-                                {task.completed && <Check size={10} strokeWidth={3} />}
-                              </button>
+                                          <button
+              className={`tg-block-check ${task.completed ? 'is-checked' : ''}`}
+              onClick={(e) => { e.stopPropagation(); if (item.occurrenceDate) toggleTaskOccurrence(task.id, item.occurrenceDate, item.occurrenceIndex); else toggleTask(task.id); }}
+              aria-label={task.completed ? `Mark “${task.title}” as active` : `Complete “${task.title}”`}
+              aria-pressed={task.completed}
+            >
+              {task.completed && <Check size={10} strokeWidth={3} />}
+            </button>
                             )}
                             <strong>{item.title}</strong>
+                            {item.chore && <span className="chore-tag">Chore</span>}
                             {item.subtitle && <span>{item.subtitle}</span>}
                           </div>
                           {detailed && task && (
@@ -886,7 +950,8 @@ export function CalendarView() {
                     return (
                       <div
                         key={key}
-                        className={`tg-col ${isToday ? 'is-today' : ''}`}
+                        data-day={key}
+                        className={`tg-col ${isToday ? 'is-today' : ''} ${tlDrag && tlDrag.mode === 'move' && tlDrag.moved && tlDrag.dayKey === key && tlDrag.dayKey !== tlDrag.origDate ? 'is-drop-target' : ''}`}
                         onPointerDown={(e) => startColPress(e, key)}
                       >
                         {isToday && nowMin >= viewStartMin && nowMin <= viewEndMin && (
@@ -934,7 +999,7 @@ export function CalendarView() {
                             if (!task) return null;
                             return (
                               <div key={item.id} className="agenda-entry">
-                                <TaskRow task={task} showList />
+                                <TaskRow task={task} showList occurrenceDate={item.occurrenceDate} occurrenceIndex={item.occurrenceIndex} />
                                 {taskDetailBlock(task)}
                               </div>
                             );
@@ -943,7 +1008,7 @@ export function CalendarView() {
                             <div key={item.id} className="agenda-entry">
                               <button
                                 type="button"
-                                className={`agenda-layer-row kind-${item.kind} ${item.done ? 'is-done' : ''}`}
+                                className={`agenda-layer-row kind-${item.kind} ${item.done ? 'is-done' : ''} ${item.chore ? 'is-chore' : ''}`}
                                 style={{ borderLeftColor: item.color, background: `${item.color}12` }}
                                 onClick={() => openItem(item)}
                               >

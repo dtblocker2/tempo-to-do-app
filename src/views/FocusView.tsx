@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { BarChart3, Check, ChevronDown, Coffee, Gauge, Maximize2, Pause, Play, Plus, RotateCcw, Settings2, SkipForward, Square, Timer, Trash2, Zap, X } from 'lucide-react';
 import { addDaysKey, dateKey, prettyDay, prettyTime } from '../lib/date';
+import { announceFocusFinished } from '../lib/focusFinish';
 import { FullScreenTimer } from '../components/FullScreenTimer';
 import { ListGlyph } from '../components/ListIcon';
 import { formatMinLabel } from '../lib/layers';
@@ -196,19 +197,20 @@ export function FocusView() {
     resetTimer(durations, breakEvery);
   };
 
-  const saveFocusFromTimer = (now: number): boolean => {
+  const saveFocusFromTimer = (now: number): number => {
     const t = getTimer();
     const result = buildFocusResult(t, now);
-    if (!result || result.totalMs < MIN_WORK_MS) return false;
+    if (!result || result.totalMs < MIN_WORK_MS) return 0;
+    const minutes = Math.max(1, Math.round(result.totalMs / 60_000));
     addFocusSession({
-      minutes: Math.max(1, Math.round(result.totalMs / 60_000)),
+      minutes,
       taskId: result.taskId ?? undefined,
       kind: 'pomodoro',
       startedAt: new Date(result.startedAt).toISOString(),
       endedAt: new Date(result.endedAt).toISOString(),
       segments: result.segments.map((s) => ({ start: new Date(s.start).toISOString(), end: new Date(s.end).toISOString() })),
     });
-    return true;
+    return minutes;
   };
 
   const stopFlow = () => {
@@ -233,6 +235,7 @@ export function FocusView() {
     }
     const minutes = saveStopwatch(addFocusSession, result, result.segments);
     notify(`Flow session saved · ${formatMinLabel(minutes)}`, 'success');
+    announceFocusFinished({ taskId: result.taskId, kind: 'stopwatch', minutes });
   };
 
   const stopFocus = () => {
@@ -247,7 +250,7 @@ export function FocusView() {
       setShortConfirm('focus');
       return;
     }
-    saveFocusFromTimer(now);
+    const minutes = saveFocusFromTimer(now);
     const nextCycle = t.cycle + 1;
     const earnLong = nextCycle >= breakEvery;
     finishFocusSession(earnLong, durations, breakEvery, autoStart);
@@ -257,6 +260,7 @@ export function FocusView() {
         : `Focus session saved${autoStart ? ' · Break started' : ''}.`,
       'success',
     );
+    if (minutes > 0) announceFocusFinished({ taskId: t.taskId, kind: 'pomodoro', minutes });
   };
 
   const skip = () => {

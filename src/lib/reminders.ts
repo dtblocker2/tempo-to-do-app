@@ -5,6 +5,8 @@ import { dateKey, dateTime } from './date';
 import { playSound, resolveReminderSound } from './sounds';
 
 const FIRED_KEY = 'tempo.reminders.fired';
+/** Window event that opens the in-app reminder popup. */
+export const REMINDER_POPUP_EVENT = 'tempo-reminder-popup';
 
 const loadFired = (): Record<string, number> => {
   try {
@@ -21,6 +23,56 @@ const saveFired = (fired: Record<string, number>) => {
     // ignore storage errors
   }
 };
+
+export interface MissedReminder {
+  taskId: string;
+  title: string;
+  offset: number;
+  trigger: number;
+  dueDate: string;
+  dueTime?: string;
+  body: string;
+}
+
+/**
+ * Reminders whose time passed in the last 7 days while Tempo was closed and
+ * that never fired. They are shown in the Welcome back popup so they are not lost.
+ */
+export function findMissedReminders(data: AppData, now = new Date()): MissedReminder[] {
+  const fired = loadFired();
+  const nowMs = now.getTime();
+  const maxAge = 7 * 24 * 3600_000;
+  const out: MissedReminder[] = [];
+  for (const task of data.tasks) {
+    if (task.completed || task.wontDo || !task.dueDate || task.reminders.length === 0) continue;
+    const due = dateTime(task.dueDate, task.dueTime ?? '09:00');
+    if (!due) continue;
+    for (const offset of task.reminders) {
+      const trigger = due.getTime() - offset * 60_000;
+      if (trigger > nowMs) continue;
+      if (nowMs - trigger > maxAge) continue;
+      if (fired[`task:${task.id}:${offset}`]) continue;
+      out.push({
+        taskId: task.id,
+        title: task.title,
+        offset,
+        trigger,
+        dueDate: task.dueDate,
+        dueTime: task.dueTime,
+        body: offset === 0 ? 'It is time.' : `Starts in ${offset} min.`,
+      });
+    }
+  }
+  return out.sort((a, b) => a.trigger - b.trigger);
+}
+
+/** Mark these reminders as handled so they do not show again on the next open. */
+export function acknowledgeMissedReminders(list: MissedReminder[], now = Date.now()): void {
+  if (list.length === 0) return;
+  const fired = loadFired();
+  for (const item of list) fired[`task:${item.taskId}:${item.offset}`] = now;
+  saveFired(fired);
+}
 
 
 export function sendBrowserNotification(title: string, body: string, tag?: string): boolean {
@@ -64,8 +116,14 @@ export function useReminders(data: AppData, notify: (message: string, tone?: 'de
     let lastGeoCheck = 0;
     let geoBusy = false;
 
-    const fire = (title: string, body: string, tag: string, listId?: string) => {
+    const fire = (title: string, body: string, tag: string, listId?: string, taskId?: string, location?: { label: string; lat: number; lng: number } | null) => {
       notify(`${title} — ${body}`);
+      if (taskId) {
+        // The app is open, so ask right away what to do next.
+        window.dispatchEvent(
+          new CustomEvent(REMINDER_POPUP_EVENT, { detail: { taskId, title, body, location: location ?? null } }),
+        );
+      }
       if (isNative()) {
         // Task reminders, the daily nudge and the focus alarm are scheduled natively.
         // Location reminders have no native scheduler, so show them right away.
@@ -103,12 +161,12 @@ export function useReminders(data: AppData, notify: (message: string, tone?: 'de
             if (!last || nowMs - last >= 60_000) {
               const late = nowMs - trigger > 7 * 24 * 3600_000;
               if (late) continue;
-              fire(task.title, offset === 0 ? 'It is time.' : `Starts in ${offset} min.`, key, task.listId);
+              fire(task.title, offset === 0 ? 'It is time.' : `Starts in ${offset} min.`, key, task.listId, task.id, task.location ?? null);
               fired[key] = nowMs;
               dirty = true;
             }
           } else if (!last && nowMs - trigger <= 90_000) {
-            fire(task.title, offset === 0 ? 'It is time.' : `Starts in ${offset} min.`, key, task.listId);
+            fire(task.title, offset === 0 ? 'It is time.' : `Starts in ${offset} min.`, key, task.listId, task.id, task.location ?? null);
             fired[key] = nowMs;
             dirty = true;
           }
@@ -158,7 +216,7 @@ export function useReminders(data: AppData, notify: (message: string, tone?: 'de
                   const km = distanceKm(pos.coords.latitude, pos.coords.longitude, task.location.lat, task.location.lng);
                   const key = `location:${task.id}`;
                   if (km <= 0.3 && (!fresh[key] || Date.now() - fresh[key] > 6 * 3600_000)) {
-                    fire(task.title, `You are near ${task.location.label}.`, key, task.listId);
+                    fire(task.title, `You are near ${task.location.label}.`, key, task.listId, task.id, task.location);
                     fresh[key] = Date.now();
                     changed = true;
                   }

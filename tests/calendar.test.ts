@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { applyFeedOccurrences, expandIcs, icsTaskId } from '../src/lib/ics';
 import { buildTaskTimePatch, taskTimeLabel } from '../src/lib/tasks';
+import { buildDayItems } from '../src/lib/layers';
 import { feedNameFromUrl, normalizeIcsUrl } from '../src/lib/calendarSync';
 import type { CalendarFeed, Task } from '../src/types';
 
@@ -198,6 +199,76 @@ test('calendar links: webcal and bare hosts become https links with a friendly n
   assert.equal(normalizeIcsUrl('webcal://example.com/cal.ics'), 'https://example.com/cal.ics');
   assert.equal(normalizeIcsUrl('calendar.google.com/ical/abc/basic.ics'), 'https://calendar.google.com/ical/abc/basic.ics');
   assert.equal(feedNameFromUrl('https://example.com/team_holidays.ics'), 'team holidays');
+});
+
+test('layers: a timed task that runs past midnight shows on each day it touches', () => {
+  const task: Task = {
+    id: 't-late', title: 'Late study', notes: '', listId: 'inbox', completed: false,
+    dueDate: '2026-06-10', dueTime: '22:00', durationMin: 180, priority: 'none', tags: [],
+    subtasks: [], attachments: [], comments: [], assignees: [], reminders: [], repeat: 'none',
+    constantReminder: false, createdAt: '2026-06-10T08:00:00.000Z', order: 1,
+  };
+  const data = {
+    lists: [{ id: 'inbox', name: 'Inbox', color: '#4f6ef7', icon: 'inbox', background: '', members: [] }],
+    tasks: [task], habits: [], countdowns: [], focusSessions: [],
+    settings: { timeline: { tasks: true, focus: false, events: false, habits: false, countdowns: false }, hideCompletedInTimeline: false },
+  } as unknown as Parameters<typeof buildDayItems>[0];
+
+  const before = buildDayItems(data, '2026-06-09');
+  assert.equal(before.length, 0);
+
+  const firstDay = buildDayItems(data, '2026-06-10');
+  assert.equal(firstDay.length, 1);
+  assert.equal(firstDay[0].timed, true);
+  assert.equal(firstDay[0].start, 22 * 60);
+  assert.equal(firstDay[0].duration, 120);
+  assert.equal(firstDay[0].fullStart, 22 * 60);
+  assert.equal(firstDay[0].fullDuration, 180);
+  assert.equal(firstDay[0].taskId, 't-late');
+
+  const nextDay = buildDayItems(data, '2026-06-11');
+  assert.equal(nextDay.length, 1);
+  assert.equal(nextDay[0].start, 0);
+  assert.equal(nextDay[0].duration, 60);
+  assert.equal(nextDay[0].fullStart, 22 * 60);
+  assert.equal(nextDay[0].fullDuration, 180);
+  assert.equal(nextDay[0].taskId, 't-late');
+  assert.notEqual(nextDay[0].id, firstDay[0].id);
+
+  assert.equal(buildDayItems(data, '2026-06-12').length, 0);
+
+  // A short task that ends before midnight stays on its own day only.
+  const shortData = { ...data, tasks: [{ ...task, durationMin: 60 }] } as typeof data;
+  assert.equal(buildDayItems(shortData, '2026-06-10').length, 1);
+  assert.equal(buildDayItems(shortData, '2026-06-11').length, 0);
+});
+
+test('layers: a repeating task shows on each repeat day', () => {
+  const task: Task = {
+    id: 't-repeat', title: 'Read 20 pages', notes: '', listId: 'inbox', completed: false,
+    dueDate: '2026-06-10', dueTime: undefined, durationMin: 30, priority: 'none', tags: [],
+    subtasks: [], attachments: [], comments: [], assignees: [], reminders: [], repeat: 'daily',
+    repeatEvery: 1, repeatIndex: 1, repeatDays: [], constantReminder: false, createdAt: '2026-06-10T08:00:00.000Z', order: 1,
+  };
+  const data = {
+    lists: [{ id: 'inbox', name: 'Inbox', color: '#4f6ef7', icon: 'inbox', background: '', members: [] }],
+    tasks: [task], habits: [], countdowns: [], focusSessions: [],
+    settings: { timeline: { tasks: true, focus: false, events: false, habits: false, countdowns: false }, hideCompletedInTimeline: false },
+  } as unknown as Parameters<typeof buildDayItems>[0];
+
+  const firstDay = buildDayItems(data, '2026-06-10');
+  assert.equal(firstDay.length, 1);
+  assert.equal(firstDay[0].taskId, 't-repeat');
+  assert.equal(firstDay[0].projected, false);
+  assert.equal(firstDay[0].occurrenceDate, '2026-06-10');
+
+  const nextDay = buildDayItems(data, '2026-06-11');
+  assert.equal(nextDay.length, 1);
+  assert.equal(nextDay[0].taskId, 't-repeat');
+  assert.equal(nextDay[0].projected, true);
+  assert.equal(nextDay[0].occurrenceDate, '2026-06-11');
+
+  assert.equal(buildDayItems(data, '2026-06-09').length, 0);
 });
 
 console.log(`\n${passed} calendar checks passed.`);

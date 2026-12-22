@@ -75,7 +75,7 @@ export function FullScreenTimer({ onClose }: { onClose: () => void }) {
 
       <div className="fs-timer-center">
         <span className="fs-timer-label">{label}</span>
-        <div className="fs-timer-digits" aria-live="off">
+        <div className={`fs-timer-digits ${parts.length >= 3 ? 'is-long' : ''}`} aria-live="off">
           {parts.map((part, i) => (
             <span key={i} className="fs-digit-group">
               {i > 0 && <span className="fs-timer-colon">:</span>}

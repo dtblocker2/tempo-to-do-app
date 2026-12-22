@@ -26,10 +26,11 @@ import {
   Sun,
   Timer,
   TrendingUp,
+  Trash2,
   type LucideIcon,
 } from 'lucide-react';
 import type { AppData, NavTarget } from '../types';
-import { shortDate } from '../lib/date';
+import { prettyDay, shortDate } from '../lib/date';
 import { useStore } from '../lib/store';
 import { useUi } from '../lib/ui';
 import { ListGlyph } from './ListIcon';
@@ -37,7 +38,7 @@ import { Modal } from './Modal';
 
 interface PaletteItem {
   id: string;
-  group: 'Commands' | 'Tasks' | 'Lists' | 'Filters';
+  group: 'Commands' | 'Tasks' | 'Lists' | 'Filters' | 'Diary' | 'Money';
   label: string;
   sub?: string;
   keywords?: string;
@@ -69,6 +70,7 @@ export function CommandPalette() {
       { id: 'c-diary', group: 'Commands', label: 'Open Diary', sub: 'Markdown and LaTeX journal', keywords: 'diary journal notes latex math write', icon: NotebookPen, run: go({ kind: 'diary' }) },
       { id: 'c-loans', group: 'Commands', label: 'Open Borrowed & lent', sub: 'Items lent and borrowed', keywords: 'loans borrowed lent items', icon: HandCoins, run: go({ kind: 'loans' }) },
       { id: 'c-stats', group: 'Commands', label: 'Open Statistics', sub: 'Progress and trends', keywords: 'statistics stats charts progress', icon: TrendingUp, run: go({ kind: 'stats' }) },
+      { id: 'c-trash', group: 'Commands', label: 'Open Trash', sub: 'Deleted tasks and diary entries', keywords: 'trash deleted restore remove', icon: Trash2, run: go({ kind: 'trash' }) },
       { id: 'c-add', group: 'Commands', label: 'Add a task', sub: 'Quick capture with natural language', keywords: 'new task add create', icon: Plus, run: () => openModal({ type: 'quickAdd' }) },
       { id: 'c-list', group: 'Commands', label: 'Create a new list', sub: 'List editor', keywords: 'new list folder project', icon: FolderPlus, run: () => openModal({ type: 'list' }) },
       { id: 'c-filter', group: 'Commands', label: 'Create a smart filter', sub: 'Filter builder', keywords: 'new filter view', icon: ListFilter, run: () => openModal({ type: 'filter' }) },
@@ -132,7 +134,34 @@ export function CommandPalette() {
       run: go({ kind: 'filter', id: filter.id }),
     }));
 
-    return [...commands, ...taskItems, ...listItems, ...filterItems];
+    // Diary text and money records, so one search finds everything. Locked diary entries stay private.
+    const diaryItems: PaletteItem[] = data.diaries
+      .filter((entry) => !entry.locked)
+      .map((entry) => {
+        const body = entry.content.replace(/[#>*`_$\\]/g, ' ').replace(/\s+/g, ' ').trim();
+        const label = entry.title.trim() || body.slice(0, 60) || prettyDay(entry.date);
+        return {
+          id: `d-${entry.id}`,
+          group: 'Diary' as const,
+          label,
+          sub: `Diary · ${prettyDay(entry.date)}${entry.tags?.length ? ` · ${entry.tags.map((t) => `#${t}`).join(' ')}` : ''}`,
+          keywords: `${entry.title} ${body} ${(entry.tags ?? []).join(' ')}`,
+          icon: NotebookPen,
+          run: go({ kind: 'diary' }),
+        };
+      });
+
+    const moneyItems: PaletteItem[] = data.transactions.map((tx) => ({
+      id: `m-${tx.id}`,
+      group: 'Money' as const,
+      label: tx.note.trim() || tx.category || (tx.type === 'income' ? 'Income' : 'Expense'),
+      sub: `Money · ${tx.type === 'income' ? '+' : '-'}₹${tx.amount.toFixed(2)} · ${tx.category} · ${shortDate(tx.date)}`,
+      keywords: `${tx.note} ${tx.category} ${tx.type} ${tx.date} ${tx.amount}`,
+      icon: Wallet,
+      run: go({ kind: 'money' }),
+    }));
+
+    return [...commands, ...taskItems, ...listItems, ...filterItems, ...diaryItems, ...moneyItems];
   }, [data, navigate, openModal, openTask, updateSettings, notify]);
 
   const q = query.trim().toLowerCase();
@@ -162,7 +191,7 @@ export function CommandPalette() {
     item.run();
   };
 
-  const groups: PaletteItem['group'][] = ['Commands', 'Tasks', 'Lists', 'Filters'];
+  const groups: PaletteItem['group'][] = ['Commands', 'Tasks', 'Lists', 'Filters', 'Diary', 'Money'];
   let flatIndex = -1;
 
   return (
@@ -186,8 +215,8 @@ export function CommandPalette() {
               execute(filtered[active]);
             }
           }}
-          placeholder="Search tasks, lists, or type a command…"
-          aria-label="Search tasks and commands"
+          placeholder="Search tasks, diary, money, lists, or type a command…"
+          aria-label="Search all data and commands"
         />
         <kbd>Esc</kbd>
       </div>

@@ -4,7 +4,7 @@ import { setTimerTask, startTimer, switchTimerMode, type TimerDurations } from '
 import type { Priority, Task } from '../types';
 import { addDaysKey, dateKey, prettyDay } from '../lib/date';
 import { useStore } from '../lib/store';
-import { buildTaskTimePatch, PRIORITY_COLOR, PRIORITY_LABEL, repeatDaysSummary } from '../lib/tasks';
+import { buildTaskTimePatch, PRIORITY_COLOR, PRIORITY_LABEL, repeatDaysSummary, repeatOccurrenceOn } from '../lib/tasks';
 import { useUi } from '../lib/ui';
 import { ListGlyph } from './ListIcon';
 
@@ -15,10 +15,12 @@ const PRIORITIES: Priority[] = ['none', 'low', 'medium', 'high'];
  * It can complete, change the start and end time, move the task to another list,
  * change priority, duplicate, mark won't do or delete the task.
  */
-export function TaskActionsSheet({ task, onClose }: { task: Task; onClose: () => void }) {
-  const { data, addTask, updateTask, toggleTask, skipRepeatOccurrence, duplicateTask, deleteTask, markTaskWontDo, notify } = useStore();
+export function TaskActionsSheet({ task, occurrenceDate, onClose }: { task: Task; occurrenceDate?: string; onClose: () => void }) {
+  const { data, addTask, updateTask, toggleTask, toggleTaskOccurrence, skipRepeatOccurrence, deleteTask, deleteTaskScoped, duplicateTask, markTaskWontDo, notify } = useStore();
   const { openTask, navigate } = useUi();
-  const [panel, setPanel] = useState<'root' | 'time' | 'list' | 'copy'>('root');
+  const [panel, setPanel] = useState<'root' | 'time' | 'list' | 'copy' | 'delete'>('root');
+  const occDate = occurrenceDate ?? task.dueDate;
+  const occIndex = task.repeat !== 'none' && occDate ? repeatOccurrenceOn(task, occDate)?.index ?? task.repeatIndex : task.repeatIndex;
   const [copyDate, setCopyDate] = useState(addDaysKey(dateKey(), 1));
 
   const initialStartDate = task.startDate ?? task.dueDate ?? dateKey();
@@ -98,7 +100,7 @@ export function TaskActionsSheet({ task, onClose }: { task: Task; onClose: () =>
     <div className="task-sheet" role="dialog" aria-label={`Quick actions for ${task.title}`}>
         <div className="task-sheet-head">
           <div>
-            <span className="task-sheet-kicker">{panel === 'time' ? 'Change time' : panel === 'list' ? 'Move to list' : panel === 'copy' ? 'Copy to another day' : 'Quick actions'}</span>
+            <span className="task-sheet-kicker">{panel === 'time' ? 'Change time' : panel === 'list' ? 'Move to list' : panel === 'copy' ? 'Copy to another day' : panel === 'delete' ? 'Delete repeating task' : 'Quick actions'}</span>
             <strong>{task.title}</strong>
           </div>
           <button className="icon-btn" onClick={panel === 'root' ? onClose : () => setPanel('root')} aria-label={panel === 'root' ? 'Close quick actions' : 'Back to quick actions'}>
@@ -111,7 +113,10 @@ export function TaskActionsSheet({ task, onClose }: { task: Task; onClose: () =>
             <button
               className="task-sheet-action"
               onClick={() => {
-                if (!task.wontDo) toggleTask(task.id);
+                if (!task.wontDo) {
+                  if (repeats && occurrenceDate && occDate && occDate !== task.dueDate) toggleTaskOccurrence(task.id, occDate, occIndex);
+                  else toggleTask(task.id);
+                }
                 onClose();
               }}
             >
@@ -202,6 +207,10 @@ export function TaskActionsSheet({ task, onClose }: { task: Task; onClose: () =>
             <button
               className="task-sheet-action is-danger"
               onClick={() => {
+                if (repeats && occDate) {
+                  setPanel('delete');
+                  return;
+                }
                 if (window.confirm(`Delete “${task.title}”? This cannot be undone.`)) {
                   deleteTask(task.id);
                   onClose();
@@ -211,6 +220,26 @@ export function TaskActionsSheet({ task, onClose }: { task: Task; onClose: () =>
               <Trash2 size={17} />
               <span>Delete task</span>
             </button>
+          </div>
+        )}
+
+        {panel === 'delete' && (
+          <div className="task-sheet-panel">
+            <p className="task-sheet-hint">“{task.title}” repeats. Choose which days to delete.</p>
+            <div className="repeat-delete-choices">
+              <button type="button" className="btn btn-soft" onClick={() => { deleteTaskScoped(task.id, 'one', occDate ?? task.dueDate); onClose(); }}>
+                <strong>Just this day</strong>
+                <em>{occDate ? prettyDay(occDate) : 'This day'} only</em>
+              </button>
+              <button type="button" className="btn btn-soft" onClick={() => { deleteTaskScoped(task.id, 'future', occDate ?? task.dueDate); onClose(); }}>
+                <strong>This and future days</strong>
+                <em>{occDate ? `From ${prettyDay(occDate)} onward` : 'From this day onward'}</em>
+              </button>
+              <button type="button" className="btn btn-danger" onClick={() => { deleteTaskScoped(task.id, 'series', occDate ?? task.dueDate); onClose(); }}>
+                <strong>Whole series</strong>
+                <em>Every repeat day</em>
+              </button>
+            </div>
           </div>
         )}
 
@@ -284,6 +313,9 @@ export function TaskActionsSheet({ task, onClose }: { task: Task; onClose: () =>
                     repeat: task.repeat,
                     repeatEvery: task.repeatEvery,
                     repeatDays: task.repeatDays ? [...task.repeatDays] : undefined,
+                    repeatUntil: task.repeatUntil,
+                    repeatCount: task.repeatCount,
+                    repeatIndex: 1,
                     constantReminder: task.constantReminder,
                   }, true);
                   notify(`Copied “${task.title}” to ${prettyDay(copyDate)}`, 'success');

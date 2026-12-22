@@ -1,7 +1,9 @@
 import { useMemo, useState } from 'react';
 import { CalendarClock, CornerDownLeft, Mic, Plus, Sparkles } from 'lucide-react';
 import { dateKey, prettyDay, prettyTime } from '../lib/date';
-import { parseTaskInput } from '../lib/nlp';
+import { formatMinLabel } from '../lib/layers';
+import { parseTaskInput, parseTaskInputs } from '../lib/nlp';
+import { checkMoveCommand, movePatch } from '../lib/quickAdd';
 import { useStore } from '../lib/store';
 import { useUi } from '../lib/ui';
 import { captureVoice } from '../lib/voice';
@@ -14,7 +16,7 @@ const EXAMPLES = [
 ];
 
 export function QuickAddModal() {
-  const { data, addTask, notify } = useStore();
+  const { data, addTask, updateTask, notify } = useStore();
   const { modal, closeModal } = useUi();
   const defaults = modal?.type === 'quickAdd' ? modal.defaults : undefined;
   const [text, setText] = useState(defaults?.text ?? '');
@@ -29,17 +31,31 @@ export function QuickAddModal() {
   const activeList = data.lists.find((l) => l.id === chosenListId);
 
   const submit = () => {
-    if (!text.trim() || !parsed) return;
-    addTask({
-      title: parsed.title,
-      listId: chosenListId,
-      dueDate: parsed.dueDate ?? defaults?.dueDate,
-      dueTime: parsed.dueTime ?? defaults?.dueTime,
-      priority: parsed.priority,
-      tags: parsed.tags,
-      repeat: parsed.repeat,
-      repeatEvery: parsed.repeatEvery,
-      durationMin: parsed.durationMin,
+    if (!text.trim()) return;
+    const now = new Date();
+    const move = checkMoveCommand(text, data, now);
+    if (move) {
+      if (move.status === 'missing') {
+        notify(`No active task matches “${move.query}”.`, 'warning');
+        return;
+      }
+      updateTask(move.task.id, movePatch(move.move));
+      notify(`Moved “${move.task.title}” to ${move.move.dueDate ? prettyDay(move.move.dueDate) : 'a new date'}${move.move.dueTime ? `, ${prettyTime(move.move.dueTime)}` : ''}`, 'success');
+      closeModal();
+      return;
+    }
+    parseTaskInputs(text, data.lists, now, { commands: true }).forEach((p) => {
+      addTask({
+        title: p.title,
+        listId: p.listId ?? chosenListId,
+        dueDate: p.dueDate ?? defaults?.dueDate,
+        dueTime: p.dueTime ?? defaults?.dueTime,
+        priority: p.priority,
+        tags: p.tags,
+        repeat: p.repeat,
+        repeatEvery: p.repeatEvery,
+        durationMin: p.durationMin,
+      });
     });
     closeModal();
   };
@@ -100,6 +116,7 @@ export function QuickAddModal() {
             <span><b>high priority</b></span>
             <span><b>tag errands</b> add a tag</span>
             <span><b>for 30m</b> duration</span>
+            <span><b>from 1pm to 7pm</b> start and end time</span>
             <span><b>every week</b> repeat</span>
           </div>
         </div>
@@ -120,7 +137,7 @@ export function QuickAddModal() {
             )}
             {parsed.priority !== 'none' && <span className={`parse-chip prio-${parsed.priority}`}>Priority: {parsed.priority}</span>}
             {parsed.repeat !== 'none' && <span className="parse-chip">Repeats: {parsed.repeatEvery ? `every ${parsed.repeatEvery} ${parsed.repeat === 'daily' ? 'days' : parsed.repeat === 'weekly' ? 'weeks' : parsed.repeat === 'monthly' ? 'months' : 'years'}` : parsed.repeat}</span>}
-            {parsed.durationMin !== undefined && <span className="parse-chip">{parsed.durationMin} min</span>}
+            {parsed.durationMin !== undefined && <span className="parse-chip">{formatMinLabel(parsed.durationMin)}</span>}
             {parsed.tags.map((tag) => <span key={tag} className="parse-chip">#{tag}</span>)}
           </div>
         </div>

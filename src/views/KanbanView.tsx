@@ -1,8 +1,8 @@
 import { useMemo, useState, type DragEvent, type FormEvent } from 'react';
 import { CalendarDays, Check, Clock, Flag, Pencil, Plus, SquareKanban, Trash2, X } from 'lucide-react';
 import type { KanbanBoard, Task } from '../types';
-import { dateKey, shortDate, prettyTime } from '../lib/date';
-import { parseTaskInput } from '../lib/nlp';
+import { dateKey, shortDate, prettyDay, prettyTime } from '../lib/date';
+import { parseTaskInputs } from '../lib/nlp';
 import { useStore } from '../lib/store';
 import { PRIORITY_COLOR } from '../lib/tasks';
 import { useUi } from '../lib/ui';
@@ -95,18 +95,19 @@ export function KanbanView() {
     if (!board) return;
     const raw = cardDraft.trim();
     if (!raw) return;
-    const parsed = parseTaskInput(raw, data.lists, new Date());
-    addTask({
-      title: parsed.title,
-      listId: parsed.listId ?? 'inbox',
-      dueDate: parsed.dueDate,
-      dueTime: parsed.dueTime,
-      priority: parsed.priority,
-      tags: parsed.tags,
-      repeat: parsed.repeat,
-      durationMin: parsed.durationMin,
-      boardId: board.id,
-      columnId: colId,
+    parseTaskInputs(raw, data.lists, new Date()).forEach((parsed) => {
+      addTask({
+        title: parsed.title,
+        listId: parsed.listId ?? 'inbox',
+        dueDate: parsed.dueDate,
+        dueTime: parsed.dueTime,
+        priority: parsed.priority,
+        tags: parsed.tags,
+        repeat: parsed.repeat,
+        durationMin: parsed.durationMin,
+        boardId: board.id,
+        columnId: colId,
+      });
     });
     setCardDraft('');
     setAddingCardCol(null);

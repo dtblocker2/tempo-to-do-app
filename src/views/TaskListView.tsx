@@ -20,9 +20,10 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { CustomFilter, Task } from '../types';
-import { addDaysKey, dateKey, fullDate, prettyDay } from '../lib/date';
+import { addDaysKey, dateKey, fullDate, prettyDay, prettyTime } from '../lib/date';
 import { smartMeta } from '../lib/nav';
-import { parseTaskInput } from '../lib/nlp';
+import { parseTaskInput, parseTaskInputs } from '../lib/nlp';
+import { checkMoveCommand, movePatch } from '../lib/quickAdd';
 import { captureVoice } from '../lib/voice';
 import { useStore } from '../lib/store';
 import { sortTasks, taskGroupKey } from '../lib/tasks';
@@ -216,16 +217,29 @@ export function TaskListView() {
 
   const submitDraft = () => {
     if (!draft.trim() || !canAdd) return;
-    const p = parseTaskInput(draft, data.lists, new Date(), { commands: true });
-    addTask({
-      title: p.title,
-      listId: p.listId ?? defaultListId,
-      dueDate: p.dueDate ?? defaultDue,
-      dueTime: p.dueTime,
-      priority: p.priority,
-      tags: p.tags,
-      repeat: p.repeat,
-      durationMin: p.durationMin,
+    const nowDate = new Date();
+    const move = checkMoveCommand(draft, data, nowDate);
+    if (move) {
+      if (move.status === 'missing') {
+        notify(`No active task matches “${move.query}”.`, 'warning');
+        return;
+      }
+      updateTask(move.task.id, movePatch(move.move));
+      notify(`Moved “${move.task.title}” to ${move.move.dueDate ? prettyDay(move.move.dueDate) : 'a new date'}${move.move.dueTime ? `, ${prettyTime(move.move.dueTime)}` : ''}`, 'success');
+      setDraft('');
+      return;
+    }
+    parseTaskInputs(draft, data.lists, nowDate, { commands: true }).forEach((p) => {
+      addTask({
+        title: p.title,
+        listId: p.listId ?? defaultListId,
+        dueDate: p.dueDate ?? defaultDue,
+        dueTime: p.dueTime,
+        priority: p.priority,
+        tags: p.tags,
+        repeat: p.repeat,
+        durationMin: p.durationMin,
+      });
     });
     setDraft('');
   };

@@ -1,6 +1,7 @@
 import type { AppData } from '../types';
-import { dateKey, parseKey } from './date';
+import { addDaysKey, dateKey, daysBetween, parseKey } from './date';
 import { habitsOnDay, isGoal, isGoalLogged, isHabitDone } from './habits';
+import { repeatOccurrenceOn } from './tasks';
 
 export type DayItemKind = 'task' | 'focus' | 'event' | 'habit' | 'countdown';
 
@@ -14,11 +15,24 @@ export interface DayItem {
   start: number;
   /** Minutes. Zero for all-day items. */
   duration: number;
+  /** First day of a timed task that crosses midnight. */
+  rangeStartDate?: string;
+  /** Full task start and length in minutes, used for labels on each day piece. */
+  fullStart?: number;
+  fullDuration?: number;
   subtitle?: string;
   taskId?: string;
+  /** For repeating tasks: the repeat date this item represents. */
+  occurrenceDate?: string;
+  /** 1-based occurrence index for repeating tasks. */
+  occurrenceIndex?: number;
+  /** True when this item is a repeat occurrence, not the original due date. */
+  projected?: boolean;
   refId?: string;
   done?: boolean;
   sessionKind?: string;
+  /** Chore tasks and focus time on chore tasks appear on timelines, but stay out of statistics. */
+  chore?: boolean;
 }
 
 const toMin = (time?: string): number => {
@@ -52,39 +66,125 @@ export function buildDayItems(data: AppData, key: string, now = new Date()): Day
 
   if (layers.tasks) {
     data.tasks.forEach((task) => {
-      if (task.dueDate !== key) return;
+      if (!task.dueDate) return;
+      // Tasks marked as won't do never show on the calendar timeline.
+      if (task.wontDo) return;
       if (task.completed && data.settings.hideCompletedInTimeline) return;
       const list = data.lists.find((l) => l.id === task.listId);
       const color = list?.color ?? '#4f6ef7';
+      const chore = !!list?.chore;
+      const subtitle = task.notes.trim() ? task.notes.replace(/[#>*`_-]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180) : undefined;
+      const activeRepeat = task.repeat !== 'none' && !task.completed && !task.wontDo;
+
+      if (activeRepeat) {
+        const candidates: { occDate: string; index: number }[] = [];
+        const todayOcc = repeatOccurrenceOn(task, key);
+        if (todayOcc) candidates.push({ occDate: todayOcc.date, index: todayOcc.index });
+        const prevOcc = task.dueTime ? repeatOccurrenceOn(task, addDaysKey(key, -1)) : null;
+        if (prevOcc) {
+          const start = toMin(task.dueTime);
+          const duration = Math.max(5, Math.min(12 * 60, task.durationMin ?? 30));
+          if (start + duration > 1440) candidates.push({ occDate: prevOcc.date, index: prevOcc.index });
+        }
+        const seen = new Set<string>();
+        candidates.forEach(({ occDate, index }) => {
+          const sig = `${occDate}-${index}`;
+          if (seen.has(sig)) return;
+          seen.add(sig);
+          const offset = daysBetween(occDate, key);
+          if (offset < 0) return;
+          const projected = occDate !== task.dueDate;
+          if (task.dueTime) {
+            const start = toMin(task.dueTime);
+            const duration = Math.max(5, Math.min(12 * 60, task.durationMin ?? 30));
+            const dayStart = offset * 1440;
+            const from = Math.max(start, dayStart);
+            const to = Math.min(start + duration, dayStart + 1440);
+            if (to <= from) return;
+            items.push({
+              id: offset === 0 ? `task-${task.id}-${occDate}` : `task-${task.id}-${occDate}-d${offset}`,
+              kind: 'task',
+              title: task.title,
+              color,
+              timed: true,
+              start: from - dayStart,
+              duration: to - from,
+              rangeStartDate: occDate,
+              fullStart: start,
+              fullDuration: duration,
+              subtitle,
+              taskId: task.id,
+              done: task.completed,
+              chore,
+              occurrenceDate: occDate,
+              occurrenceIndex: index,
+              projected,
+            });
+            return;
+          }
+          if (occDate !== key) return;
+          items.push({
+            id: `task-${task.id}-${occDate}`,
+            kind: 'task',
+            title: task.title,
+            color,
+            timed: false,
+            start: 0,
+            duration: 0,
+            subtitle,
+            taskId: task.id,
+            done: task.completed,
+            chore,
+            occurrenceDate: occDate,
+            occurrenceIndex: index,
+            projected,
+          });
+        });
+        return;
+      }
+
       if (task.dueTime) {
+        // Split a timed task that runs past midnight across the days it touches.
         const start = toMin(task.dueTime);
         const duration = Math.max(5, Math.min(12 * 60, task.durationMin ?? 30));
+        const offset = daysBetween(task.dueDate, key);
+        if (offset < 0) return;
+        const dayStart = offset * 1440;
+        const from = Math.max(start, dayStart);
+        const to = Math.min(start + duration, dayStart + 1440);
+        if (to <= from) return;
         items.push({
-          id: `task-${task.id}`,
+          id: offset === 0 ? `task-${task.id}` : `task-${task.id}-d${offset}`,
           kind: 'task',
           title: task.title,
           color,
           timed: true,
-          start,
-          duration,
-          subtitle: task.notes.trim() ? task.notes.replace(/[#>*`_-]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180) : undefined,
+          start: from - dayStart,
+          duration: to - from,
+          rangeStartDate: task.dueDate,
+          fullStart: start,
+          fullDuration: duration,
+          subtitle,
           taskId: task.id,
           done: task.completed,
+          chore,
         });
-      } else {
-        items.push({
-          id: `task-${task.id}`,
-          kind: 'task',
-          title: task.title,
-          color,
-          timed: false,
-          start: 0,
-          duration: 0,
-          subtitle: task.notes.trim() ? task.notes.replace(/[#>*`_-]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180) : undefined,
-          taskId: task.id,
-          done: task.completed,
-        });
+        return;
       }
+      if (task.dueDate !== key) return;
+      items.push({
+        id: `task-${task.id}`,
+        kind: 'task',
+        title: task.title,
+        color,
+        timed: false,
+        start: 0,
+        duration: 0,
+        subtitle,
+        taskId: task.id,
+        done: task.completed,
+        chore,
+      });
     });
   }
 
@@ -98,6 +198,7 @@ export function buildDayItems(data: AppData, key: string, now = new Date()): Day
         ? session.segments.map((s) => ({ start: new Date(s.start).getTime(), end: new Date(s.end).getTime() }))
         : [{ start: startMs, end: endMs }];
       const task = session.taskId ? data.tasks.find((t) => t.id === session.taskId) : undefined;
+      const chore = !!task && !!data.lists.find((l) => l.id === task.listId)?.chore;
       const isFlow = session.kind === 'stopwatch';
       segs.forEach((seg, i) => {
         const from = Math.max(seg.start, dayStart);
@@ -113,9 +214,10 @@ export function buildDayItems(data: AppData, key: string, now = new Date()): Day
           timed: true,
           start,
           duration,
-          subtitle: `${isFlow ? 'Stopwatch' : 'Pomodoro'} · ${fmtClock(start)} – ${fmtClock(start + duration)}`,
+          subtitle: `${chore ? 'Chore · ' : ''}${isFlow ? 'Stopwatch' : 'Pomodoro'} · ${fmtClock(start)} – ${fmtClock(start + duration)}`,
           taskId: session.taskId,
           sessionKind: session.kind ?? 'pomodoro',
+          chore,
         });
       });
     });

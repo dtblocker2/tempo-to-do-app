@@ -43,6 +43,9 @@ interface TempoWidgetPlugin {
   consumeLaunch(): Promise<{ view?: string; action?: string; widgetId?: number }>;
   refresh(): Promise<void>;
   configureWidget(options: { appWidgetId: number; countdownId: string }): Promise<void>;
+  configureTaskWidget(options: { appWidgetId: number; taskFilter: string }): Promise<void>;
+  getWidgetConfig(options: { appWidgetId: number }): Promise<Record<string, string>>;
+  configureWidgetOption(options: { appWidgetId: number; key: string; value: string }): Promise<void>;
   consumeSharedText(): Promise<{ text?: string }>;
 }
 
@@ -146,6 +149,48 @@ export async function configureCountdownWidget(appWidgetId: number, countdownId:
   }
 }
 
+export interface WidgetConfigValues {
+  countdownId?: string;
+  taskFilter?: string;
+  habitFilter?: string;
+  timelineFilter?: string;
+  goalId?: string;
+  moneyShowFree?: string;
+  heatmapDays?: string;
+}
+
+/** Saved per-widget choices, so a picker can mark the active option. */
+export async function getWidgetConfig(appWidgetId: number): Promise<WidgetConfigValues> {
+  if (!pluginReady()) return {};
+  try {
+    return (await TempoWidget.getWidgetConfig({ appWidgetId })) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+/** Save one per-widget option for the Habits, Timeline, Goals, Money or Heatmap widget. */
+export async function configureWidgetOption(appWidgetId: number, key: string, value: string): Promise<boolean> {
+  if (!pluginReady()) return false;
+  try {
+    await TempoWidget.configureWidgetOption({ appWidgetId, key, value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Point one task list widget instance at its own list or filter, without touching others. */
+export async function configureTaskListWidget(appWidgetId: number, taskFilter: string): Promise<boolean> {
+  if (!pluginReady()) return false;
+  try {
+    await TempoWidget.configureTaskWidget({ appWidgetId, taskFilter });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Live timer in the notification bar
 // ---------------------------------------------------------------------------
@@ -158,11 +203,15 @@ interface TempoTimerPlugin {
     countdown: boolean;
     endAt: number;
     elapsedMs: number;
+    /** Linked task id. Adds a Done button to the timer notification. */
+    taskId?: string;
   }): Promise<void>;
   hide(): Promise<void>;
   getDnd(): Promise<{ granted: boolean; active: boolean }>;
   setDnd(options: { on: boolean }): Promise<{ granted: boolean; active: boolean }>;
   openDndSettings(): Promise<void>;
+  getBatteryStatus(): Promise<{ exempt: boolean }>;
+  openBatterySettings(): Promise<void>;
 }
 
 const TempoTimer = registerPlugin<TempoTimerPlugin>('TempoTimer');
@@ -195,6 +244,48 @@ export async function openDndSettings(): Promise<void> {
     await TempoTimer.openDndSettings();
   } catch {
     // ignore
+  }
+}
+
+/** True when Android cannot delay Tempo to save battery. */
+export async function getBatteryExempt(): Promise<boolean> {
+  if (!isNative() || !Capacitor.isPluginAvailable('TempoTimer')) return false;
+  try {
+    const res = await TempoTimer.getBatteryStatus();
+    return !!res.exempt;
+  } catch {
+    return false;
+  }
+}
+
+/** Open the phone screen where Tempo can be excused from battery limits. */
+export async function openBatterySettings(): Promise<void> {
+  if (!isNative() || !Capacitor.isPluginAvailable('TempoTimer')) return;
+  try {
+    await TempoTimer.openBatterySettings();
+  } catch {
+    // The user can still change this in the phone settings.
+  }
+}
+
+interface TempoFileBackupPlugin {
+  saveBackupFile(options: { filename: string; content: string }): Promise<{ uri?: string }>;
+}
+
+const TempoFileBackup = registerPlugin<TempoFileBackupPlugin>('TempoFile');
+
+/**
+ * Write the automatic backup file to the phone's Downloads/Tempo folder (or the
+ * app documents folder on very old Android). Returns false on the web or when
+ * the phone refuses the write.
+ */
+export async function saveBackupFileNative(filename: string, content: string): Promise<boolean> {
+  if (!isNative() || !Capacitor.isPluginAvailable('TempoFile')) return false;
+  try {
+    const res = await TempoFileBackup.saveBackupFile({ filename, content });
+    return !!res?.uri;
+  } catch {
+    return false;
   }
 }
 
@@ -590,6 +681,7 @@ async function applyAndroidSync(data: AppData, timer: TimerSyncState): Promise<v
           countdown: info.countdown,
           endAt: info.endAt ?? 0,
           elapsedMs: info.elapsedMs ?? 0,
+          taskId: timer.taskId ?? '',
         });
       } else {
         await TempoTimer.hide();
@@ -606,32 +698,46 @@ async function applyAndroidSync(data: AppData, timer: TimerSyncState): Promise<v
     return;
   }
 
+  let pendingIds: number[] = [];
   try {
     const pending = await LocalNotifications.getPending();
-    const ids = pending.notifications.filter((n) => n.id < SNOOZE_BASE).map((n) => ({ id: n.id }));
-    if (ids.length > 0) await LocalNotifications.cancel({ notifications: ids });
+    pendingIds = pending.notifications.filter((n) => n.id < SNOOZE_BASE).map((n) => n.id);
   } catch {
-    // Continue; scheduling still works even if cleanup fails.
+    // If pending alarms cannot be read, old ones are left in place and new ones still get added.
   }
 
   const planned = buildAndroidNotifications(data, timer as TimerState).slice(0, MAX_SCHEDULED);
-  if (planned.length === 0) return;
-  try {
-    await LocalNotifications.schedule({
-      notifications: planned.map((p) => ({
-        id: p.id,
-        title: p.title,
-        body: p.body,
-        schedule: p.schedule,
-        extra: p.extra,
-        actionTypeId: p.actionTypeId,
-        channelId: p.channelId,
-        sound: p.sound,
-        smallIcon: SMALL_ICON,
-      })),
-    });
-  } catch {
-    // Nothing else to do here; the next app resume retries.
+  // Add the new alarms first. Only cancel old alarms after the new set is in place,
+  // so a failure or a closed app can never leave Tempo with no alarms at all.
+  if (planned.length > 0) {
+    try {
+      await LocalNotifications.schedule({
+        notifications: planned.map((p) => ({
+          id: p.id,
+          title: p.title,
+          body: p.body,
+          schedule: p.schedule,
+          extra: p.extra,
+          actionTypeId: p.actionTypeId,
+          channelId: p.channelId,
+          sound: p.sound,
+          smallIcon: SMALL_ICON,
+        })),
+      });
+    } catch {
+      // Keep the old alarms; the next app resume retries.
+      return;
+    }
+  }
+
+  const plannedIds = new Set(planned.map((p) => p.id));
+  const stale = pendingIds.filter((id) => !plannedIds.has(id)).map((id) => ({ id }));
+  if (stale.length > 0) {
+    try {
+      await LocalNotifications.cancel({ notifications: stale });
+    } catch {
+      // Stale alarms may fire once more. They are removed on the next sync.
+    }
   }
 }
 

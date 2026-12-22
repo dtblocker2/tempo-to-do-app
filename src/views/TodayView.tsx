@@ -5,30 +5,41 @@ import {
   Check,
   ChevronRight,
   Circle,
+  ClipboardCheck,
+  DatabaseBackup,
   Hourglass,
   ListTodo,
   Plus,
   Repeat2,
   Sparkles,
   Timer,
+  Trophy,
 } from 'lucide-react';
 import { format } from 'date-fns';
 import { countdownLabel, nextCountdownTarget } from '../lib/countdown';
 import { dateKey, parseKey, prettyDay, prettyTime } from '../lib/date';
-import { habitsOnDay, isGoal, isHabitDone, habitCountTarget, habitDurationTarget, habitKind, habitRawValue } from '../lib/habits';
+import { goalProgress, habitsOnDay, habitPeriod, isGoal, isGoalLogged, isHabitDone, habitCountTarget, habitDurationTarget, habitKind, habitRawValue } from '../lib/habits';
+import { exportOverdue, exportReminderDismissed, hideExportReminder } from '../lib/backup';
 import { buildDayItems, formatMinLabel } from '../lib/layers';
-import { parseTaskInput } from '../lib/nlp';
+import { parseTaskInput, parseTaskInputs } from '../lib/nlp';
+import { checkMoveCommand, movePatch } from '../lib/quickAdd';
 import { useStore } from '../lib/store';
+import { choreTaskIdSet } from '../lib/chores';
 import { useUi } from '../lib/ui';
 import { taskTimeLabel } from '../lib/tasks';
 import { ListGlyph } from '../components/ListIcon';
+import { SetupChecklist } from '../components/SetupChecklist';
+import { DailyReviewModal } from '../components/DailyReviewModal';
 
 export function TodayView() {
-  const { data, addTask, toggleTask, toggleHabit, notify } = useStore();
+  const { data, addTask, updateTask, toggleTask, toggleHabit, notify } = useStore();
   const { navigate, openTask, openModal } = useUi();
   const today = dateKey();
   const now = new Date();
   const [text, setText] = useState('');
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [reminderHidden, setReminderHidden] = useState(() => exportReminderDismissed());
+  const showBackupReminder = !reminderHidden && exportOverdue();
 
   const parsed = useMemo(
     () => (text.trim() ? parseTaskInput(text, data.lists, new Date(), { commands: true }) : null),
@@ -36,17 +47,31 @@ export function TodayView() {
   );
 
   const submit = () => {
-    if (!text.trim() || !parsed) return;
-    addTask({
-      title: parsed.title,
-      listId: parsed.listId ?? 'inbox',
-      dueDate: parsed.dueDate ?? today,
-      dueTime: parsed.dueTime,
-      priority: parsed.priority,
-      tags: parsed.tags,
-      repeat: parsed.repeat,
-      repeatEvery: parsed.repeatEvery,
-      durationMin: parsed.durationMin,
+    if (!text.trim()) return;
+    const nowDate = new Date();
+    const move = checkMoveCommand(text, data, nowDate);
+    if (move) {
+      if (move.status === 'missing') {
+        notify(`No active task matches “${move.query}”.`, 'warning');
+        return;
+      }
+      updateTask(move.task.id, movePatch(move.move));
+      notify(`Moved “${move.task.title}” to ${move.move.dueDate ? prettyDay(move.move.dueDate) : 'a new date'}${move.move.dueTime ? `, ${prettyTime(move.move.dueTime)}` : ''}`, 'success');
+      setText('');
+      return;
+    }
+    parseTaskInputs(text, data.lists, nowDate, { commands: true }).forEach((p) => {
+      addTask({
+        title: p.title,
+        listId: p.listId ?? 'inbox',
+        dueDate: p.dueDate ?? today,
+        dueTime: p.dueTime,
+        priority: p.priority,
+        tags: p.tags,
+        repeat: p.repeat,
+        repeatEvery: p.repeatEvery,
+        durationMin: p.durationMin,
+      });
     });
     setText('');
   };
@@ -67,15 +92,19 @@ export function TodayView() {
         }),
     [data.tasks, today],
   );
+  // Chores are optional and stay out of the daily progress count.
+  const choreIds = useMemo(() => choreTaskIdSet(data.lists, data.tasks), [data.lists, data.tasks]);
+  const normalTodayTasks = todaysTasks.filter((t) => !choreIds.has(t.id));
   const doneToday = useMemo(
-    () => data.tasks.filter((t) => t.completed && t.completedAt && dateKey(new Date(t.completedAt)) === today).length,
-    [data.tasks, today],
+    () => data.tasks.filter((t) => !choreIds.has(t.id) && t.completed && t.completedAt && dateKey(new Date(t.completedAt)) === today).length,
+    [data.tasks, choreIds, today],
   );
-  const totalToday = todaysTasks.length + doneToday;
+  const totalToday = normalTodayTasks.length + doneToday;
   const progress = totalToday === 0 ? 0 : Math.round((doneToday / totalToday) * 100);
 
   const todaysHabits = useMemo(() => habitsOnDay(data.habits.filter((h) => !isGoal(h)), today), [data.habits, today]);
   const habitDone = todaysHabits.filter((h) => isHabitDone(h, today)).length;
+  const activeGoals = useMemo(() => data.habits.filter((h) => isGoal(h) && !h.paused), [data.habits]);
 
   const dayItems = useMemo(
     () =>
@@ -116,10 +145,13 @@ export function TodayView() {
       <div className="page-head page-head-plain">
         <div className="page-head-row">
           <div className="page-head-text">
-            <h1 className="page-title">Today</h1>
+            <h1 className="page-title">Overview</h1>
             <p className="page-sub">{format(now, 'EEEE, MMMM d')}</p>
           </div>
           <div className="page-head-actions">
+            <button className="btn btn-ghost" onClick={() => setReviewOpen(true)}>
+              <ClipboardCheck size={16} /> Daily review
+            </button>
             <button className="btn btn-ghost" onClick={() => navigate({ kind: 'focus' })}>
               <Timer size={16} /> Focus
             </button>
@@ -131,6 +163,20 @@ export function TodayView() {
       </div>
 
       <div className="tool-content today-content">
+        <SetupChecklist />
+        {showBackupReminder && (
+          <div className="settings-callout backup-reminder" role="status">
+            <DatabaseBackup size={18} />
+            <div>
+              <strong>Your data lives only on this phone</strong>
+              <span>Export a backup file and keep it on a cloud drive. Then a lost or broken phone will not lose your tasks, diary and money records.</span>
+            </div>
+            <div className="callout-actions">
+              <button className="btn btn-primary btn-sm" onClick={() => openModal({ type: 'settings', tab: 'data' })}>Export backup</button>
+              <button className="btn btn-ghost btn-sm" onClick={() => { hideExportReminder(); setReminderHidden(true); }}>Later</button>
+            </div>
+          </div>
+        )}
         <div className="today-quickadd panel">
           <Sparkles size={18} className="today-spark" />
           <input
@@ -149,7 +195,8 @@ export function TodayView() {
         {parsed && (
           <div className="today-parse-hint">
             <strong>{parsed.title || 'Task'}</strong>
-            <span>{parsed.dueDate ? prettyDay(parsed.dueDate) : 'Today'}{parsed.dueTime ? `, ${prettyTime(parsed.dueTime)}` : ''}</span>
+            <span>{parsed.dueDate ? prettyDay(parsed.dueDate) : 'Today'}            {parsed.dueTime ? `, ${prettyTime(parsed.dueTime)}` : ''}
+            {parsed.durationMin !== undefined && ` · ${formatMinLabel(parsed.durationMin)}`}</span>
             <span>{listMap.get(parsed.listId ?? '')?.name ?? 'Inbox'}</span>
             {parsed.priority !== 'none' && <span>{parsed.priority} priority</span>}
             {parsed.repeat !== 'none' && <span>repeats</span>}
@@ -235,6 +282,55 @@ export function TodayView() {
           </section>
 
           <div className="today-column">
+            <section className="panel today-card today-goals-card">
+              <div className="today-card-head">
+                <h2><Trophy size={16} /> Goals</h2>
+                <button className="link-btn" onClick={() => navigate({ kind: 'habits' })}>Manage <ChevronRight size={13} /></button>
+              </div>
+              <div className="overview-goal-add" role="group" aria-label="Add a new goal">
+                <span>New goal</span>
+                {(['weekly', 'monthly', 'yearly'] as const).map((p) => (
+                  <button key={p} type="button" className="btn btn-ghost btn-sm" onClick={() => openModal({ type: 'habit', period: p })}>
+                    <Plus size={13} /> {p === 'weekly' ? 'Weekly' : p === 'monthly' ? 'Monthly' : 'Yearly'}
+                  </button>
+                ))}
+              </div>
+              {activeGoals.length === 0 ? (
+                <p className="today-empty">No weekly, monthly or yearly goals yet. Pick a period above to add one.</p>
+              ) : (
+                <ul className="overview-goal-list">
+                  {activeGoals.map((goal) => {
+                    const period = habitPeriod(goal);
+                    const progress = goalProgress(goal, today);
+                    const logged = isGoalLogged(goal, today);
+                    const pct = Math.min(100, Math.round((progress.done / Math.max(1, progress.target)) * 100));
+                    const reached = progress.done >= progress.target;
+                    return (
+                      <li key={goal.id} className={`overview-goal ${reached ? 'is-done' : ''}`}>
+                        <div className="overview-goal-head">
+                          <span className="habit-icon" style={{ background: `${goal.color}1c`, color: goal.color }}>
+                            <ListGlyph name={goal.icon} size={15} />
+                          </span>
+                          <div className="overview-goal-text">
+                            <strong>{goal.name}</strong>
+                            <span>{period} · {progress.done} of {progress.target} {reached ? '· reached' : ''}</span>
+                          </div>
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${logged ? 'btn-ghost' : 'btn-soft'}`}
+                            onClick={() => toggleHabit(goal.id, today)}
+                          >
+                            {logged ? 'Undo today' : 'Log today +1'}
+                          </button>
+                        </div>
+                        <div className="goal-bar"><i style={{ width: `${pct}%`, background: goal.color }} /></div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
+
             <section className="panel today-card">
               <div className="today-card-head">
                 <h2><Repeat2 size={16} /> Habits</h2>
@@ -314,6 +410,7 @@ export function TodayView() {
           </div>
         </div>
       </div>
+      {reviewOpen && <DailyReviewModal onClose={() => setReviewOpen(false)} />}
     </div>
   );
 }

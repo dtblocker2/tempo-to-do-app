@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { Check, ChevronLeft, ChevronRight, Flame, Pencil, Plus, StickyNote, Trophy, X } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, Flame, ListChecks, Pencil, Plus, StickyNote, Trophy, X } from 'lucide-react';
 import type { Habit } from '../types';
 import { addDaysKey, dateKey, parseKey, prettyDay, weekStartKey } from '../lib/date';
 import {
@@ -156,6 +156,9 @@ export function HabitsView() {
             <h1 className="page-title">Habits &amp; goals</h1>
           </div>
           <div className="page-head-actions">
+            <button className="btn btn-soft" onClick={() => openModal({ type: 'habitList' })}>
+              <ListChecks size={16} /> All habits &amp; goals
+            </button>
             <button className="btn btn-primary" onClick={() => openModal({ type: 'habit' })}>
               <Plus size={16} /> New habit or goal
             </button>

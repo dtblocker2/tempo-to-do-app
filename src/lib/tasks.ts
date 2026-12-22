@@ -144,6 +144,85 @@ export const nextRepeatDateKey = (repeat: Repeat, baseKey: string, every: number
 
 export const REPEAT_DAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
+type RepeatLimitTask = Pick<Task, 'repeat' | 'repeatEvery' | 'repeatDays' | 'repeatUntil' | 'repeatCount' | 'repeatIndex'>;
+
+/** True when a repeat date is past the end date or past the repeat count. */
+export const repeatLimitReached = (
+  task: Pick<Task, 'repeatUntil' | 'repeatCount' | 'repeatIndex'>,
+  date: string,
+  index: number,
+): boolean => {
+  if (task.repeatUntil && date > task.repeatUntil) return true;
+  if (task.repeatCount !== undefined && task.repeatCount > 0 && index > task.repeatCount) return true;
+  return false;
+};
+
+/**
+ * Next occurrence after `afterKey`. Returns null when the repeat has reached
+ * its end date or its total count.
+ */
+export const nextRepeatForTask = (
+  task: RepeatLimitTask,
+  baseKey: string,
+  afterKey: string,
+): { date: string; index: number } | null => {
+  if (task.repeat === 'none') return null;
+  const date = nextRepeatDateKey(task.repeat, baseKey, repeatEveryValue(task.repeatEvery), afterKey, task.repeatDays);
+  const index = (task.repeatIndex ?? 1) + 1;
+  if (repeatLimitReached(task, date, index)) return null;
+  return { date, index };
+};
+
+/**
+ * True when this task repeats on `key`. Returns the date and occurrence index.
+ * A task repeats on its due date and every later repeat date. Past dates are
+ * not counted, so a task that is overdue shows its next future occurrence.
+ */
+export const repeatOccurrenceOn = (
+  task: Pick<Task, 'repeat' | 'repeatEvery' | 'repeatDays' | 'repeatUntil' | 'repeatCount' | 'repeatIndex' | 'repeatExceptions' | 'dueDate' | 'repeatAnchorDate'>,
+  key: string,
+): { date: string; index: number } | null => {
+  if (task.repeat === 'none') return null;
+  const start = task.dueDate ?? task.repeatAnchorDate;
+  if (!start || key < start) return null;
+  let date = start;
+  let index = task.repeatIndex ?? 1;
+  let guard = 0;
+  while (date < key && guard < 20000) {
+    if (repeatLimitReached(task, date, index)) return null;
+    date = nextRepeatKey(task.repeat, date, repeatEveryValue(task.repeatEvery), task.repeatDays);
+    index += 1;
+    guard += 1;
+  }
+  if (date !== key) return null;
+  if (repeatLimitReached(task, date, index)) return null;
+  // A date edited or deleted on its own is hidden from the series.
+  if (task.repeatExceptions?.includes(date)) return null;
+  return { date, index };
+};
+
+/** All repeat dates of a task inside [fromKey, toKey], starting at its current due date. */
+export const repeatOccurrencesBetween = (
+  task: Pick<Task, 'repeat' | 'repeatEvery' | 'repeatDays' | 'repeatUntil' | 'repeatCount' | 'repeatIndex' | 'repeatExceptions' | 'dueDate' | 'repeatAnchorDate'>,
+  fromKey: string,
+  toKey: string,
+): { date: string; index: number }[] => {
+  if (task.repeat === 'none') return [];
+  let date = task.dueDate ?? task.repeatAnchorDate;
+  if (!date) return [];
+  let index = task.repeatIndex ?? 1;
+  const out: { date: string; index: number }[] = [];
+  let guard = 0;
+  while (guard < 20000 && date <= toKey) {
+    if (repeatLimitReached(task, date, index)) break;
+    if (date >= fromKey && !task.repeatExceptions?.includes(date)) out.push({ date, index });
+    date = nextRepeatKey(task.repeat, date, repeatEveryValue(task.repeatEvery), task.repeatDays);
+    index += 1;
+    guard += 1;
+  }
+  return out;
+};
+
 /** Short repeat summary that includes chosen weekdays. */
 export const repeatDaysSummary = (repeat: Repeat, every?: number, repeatDays?: number[]): string => {
   if (repeat === 'weekly' && repeatDays && repeatDays.length > 0) {

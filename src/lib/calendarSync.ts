@@ -1,4 +1,34 @@
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
+import type { CalendarFeed } from '../types';
+
+/** A feed syncs at most this often in the background. */
+export const FEED_SYNC_GAP_MS = 24 * 60 * 60 * 1000;
+/** A feed that failed is tried again after this wait. */
+export const FEED_RETRY_GAP_MS = 60 * 60 * 1000;
+
+export type FeedHealth = 'ok' | 'stale' | 'error' | 'never';
+
+/** How trustworthy the feed's tasks are right now. */
+export function feedHealth(feed: CalendarFeed, now = Date.now()): FeedHealth {
+  if (feed.lastError) return 'error';
+  if (!feed.lastSyncedAt) return 'never';
+  const at = new Date(feed.lastSyncedAt).getTime();
+  if (!Number.isFinite(at) || now - at >= FEED_SYNC_GAP_MS) return 'stale';
+  return 'ok';
+}
+
+/** Feeds that should sync now: never synced, older than a day, or failed over an hour ago. */
+export function feedsDueForSync(feeds: CalendarFeed[], now = Date.now()): CalendarFeed[] {
+  return feeds.filter((feed) => {
+    if (feed.lastError) {
+      const attempt = feed.lastAttemptAt ? new Date(feed.lastAttemptAt).getTime() : 0;
+      return !attempt || !Number.isFinite(attempt) || now - attempt >= FEED_RETRY_GAP_MS;
+    }
+    if (!feed.lastSyncedAt) return true;
+    const at = new Date(feed.lastSyncedAt).getTime();
+    return !Number.isFinite(at) || now - at >= FEED_SYNC_GAP_MS;
+  });
+}
 
 /** Clean up a calendar link the user pasted: webcal:// works, full URL is assumed. */
 export function normalizeIcsUrl(raw: string): string {

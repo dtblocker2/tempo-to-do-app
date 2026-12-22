@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { App } from '@capacitor/app';
 import type { PluginListenerHandle } from '@capacitor/core';
+import type { WidgetConfigKind } from '../types';
 import {
   consumeLaunchAction,
   consumeSharedText,
@@ -19,7 +20,7 @@ import {
 } from '../lib/android';
 import { resolveReminderSound } from '../lib/sounds';
 import { useStore } from '../lib/store';
-import { getTimer, resetTimer, startTimer, switchTimerMode, useTimer } from '../lib/timer';
+import { getTimer, pauseTimer, resetTimer, startTimer, switchTimerMode, useTimer } from '../lib/timer';
 import { useUi } from '../lib/ui';
 
 /**
@@ -27,7 +28,7 @@ import { useUi } from '../lib/ui';
  * reminders in sync with the local data, and wires the Android back button.
  */
 export function AndroidBridge() {
-  const { data, toggleTask, toggleHabit, notify } = useStore();
+  const { data, toggleTask, toggleHabit, notify, syncCloudNow } = useStore();
   const ui = useUi();
   const timer = useTimer();
 
@@ -41,6 +42,8 @@ export function AndroidBridge() {
   toggleHabitRef.current = toggleHabit;
   const notifyRef = useRef(notify);
   notifyRef.current = notify;
+  const syncCloudRef = useRef(syncCloudNow);
+  syncCloudRef.current = syncCloudNow;
 
   // Keep the widget snapshot fresh while the app is open.
   useEffect(() => {
@@ -94,6 +97,17 @@ export function AndroidBridge() {
           toggleHabitRef.current(action.habitId, action.date || new Date().toISOString().slice(0, 10));
         } else if (action.type === 'timerStop') {
           resetTimer(durations, Math.max(1, latest.settings.longBreakEvery || 4));
+        } else if (action.type === 'timerToggle') {
+          const cur = getTimer();
+          if (cur.running) pauseTimer();
+          else if (cur.mode === 'stopwatch' ? cur.elapsed > 0 : cur.remaining > 0) startTimer(durations);
+        } else if (action.type === 'timerTaskDone' && action.taskId) {
+          const task = dataRef.current.tasks.find((t) => t.id === action.taskId);
+          if (task && !task.completed) {
+            toggleRef.current(task.id);
+            notifyRef.current(`Marked done: ${task.title}`, 'success');
+          }
+          resetTimer(durations, Math.max(1, latest.settings.longBreakEvery || 4));
         }
       }
     };
@@ -113,8 +127,29 @@ export function AndroidBridge() {
         } else if (launch.view === 'today') {
           currentUi.navigate({ kind: 'home' });
         } else if (launch.view === 'widget-config') {
-          currentUi.navigate({ kind: 'countdown' });
-          if (launch.widgetId) currentUi.openModal({ type: 'widgetConfig', widgetId: launch.widgetId });
+          const kindByAction: Record<string, WidgetConfigKind> = {
+            taskfilter: 'taskList',
+            habitfilter: 'habitList',
+            timelinefilter: 'timelineList',
+            goalfilter: 'goalList',
+            moneyfilter: 'moneyList',
+            heatmapfilter: 'heatmapList',
+          };
+          const kind: WidgetConfigKind = (launch.action && kindByAction[launch.action]) || 'countdown';
+          currentUi.navigate(kind === 'countdown' ? { kind: 'countdown' } : { kind: 'home' });
+          if (launch.widgetId) {
+            currentUi.openModal({ type: 'widgetConfig', widgetId: launch.widgetId, kind });
+          }
+        } else if (launch.view === 'tasks') {
+          // A Task list widget opens the same list, filter or smart view it shows.
+          const target = launch.action || 'all';
+          if (target.startsWith('list:')) currentUi.navigate({ kind: 'list', id: target.slice(5) });
+          else if (target.startsWith('filter:')) currentUi.navigate({ kind: 'filter', id: target.slice(7) });
+          else if (target === 'today') currentUi.navigate({ kind: 'smart', id: 'today' });
+          else if (target === 'next7') currentUi.navigate({ kind: 'smart', id: 'next7' });
+          else if (target === 'completed') currentUi.navigate({ kind: 'smart', id: 'completed' });
+          else if (target === 'all') currentUi.navigate({ kind: 'smart', id: 'all' });
+          else currentUi.navigate({ kind: 'home' });
         } else if (launch.view === 'countdown') {
           currentUi.navigate({ kind: 'countdown' });
         } else if (launch.view === 'calendar') {
@@ -140,6 +175,8 @@ export function AndroidBridge() {
         }
       }
       if (disposed) return;
+      // Sync with the WebDAV folder again after the app returns to the screen.
+      void syncCloudRef.current({ silent: true });
       const latestData = dataRef.current;
       await saveWidgetSnapshot(latestData);
       await scheduleAndroidSync(latestData, getTimer());

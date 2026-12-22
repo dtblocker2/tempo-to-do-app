@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ModalState, NavTarget, ViewMode } from './types';
 import { hasPin, isUnlocked, markUnlocked } from './lib/lock';
 import { useReminders } from './lib/reminders';
@@ -12,6 +12,7 @@ import { QuickAddModal } from './components/QuickAddModal';
 import { ListEditorModal } from './components/ListEditorModal';
 import { FilterEditorModal } from './components/FilterEditorModal';
 import { HabitEditorModal } from './components/HabitEditorModal';
+import { HabitListModal } from './components/HabitListModal';
 import { EventEditorModal } from './components/EventEditorModal';
 import { WidgetConfigModal } from './components/WidgetConfigModal';
 import { ShareModal } from './components/ShareModal';
@@ -20,6 +21,9 @@ import { ShortcutsModal } from './components/ShortcutsModal';
 import { CommandPalette } from './components/CommandPalette';
 import { LockScreen } from './components/LockScreen';
 import { TimerWatcher } from './components/TimerWatcher';
+import { ReminderPopup } from './components/ReminderPopup';
+import { FocusFinishPrompt } from './components/FocusFinishPrompt';
+import { ReopenPrompt } from './components/ReopenPrompt';
 import { AndroidBridge } from './components/AndroidBridge';
 import { WelcomeTour } from './components/WelcomeTour';
 import { TimerPopup } from './components/TimerPopup';
@@ -36,6 +40,7 @@ import { DiaryView } from './views/DiaryView';
 import { LoansView } from './views/LoansView';
 import { StatsView } from './views/StatsView';
 import { GuideView } from './views/GuideView';
+import { TrashView } from './views/TrashView';
 import { AccountView } from './views/AccountView';
 
 function ModalRouter({ modal }: { modal: ModalState }) {
@@ -43,15 +48,17 @@ function ModalRouter({ modal }: { modal: ModalState }) {
     case 'quickAdd':
       return <QuickAddModal />;
     case 'list':
-      return <ListEditorModal listId={modal.listId} />;
+      return <ListEditorModal listId={modal.listId} chore={modal.chore} />;
     case 'filter':
       return <FilterEditorModal filterId={modal.filterId} />;
     case 'habit':
-      return <HabitEditorModal habitId={modal.habitId} />;
+      return <HabitEditorModal habitId={modal.habitId} period={modal.period} />;
+    case 'habitList':
+      return <HabitListModal />;
     case 'event':
       return <EventEditorModal eventId={modal.eventId} />;
     case 'widgetConfig':
-      return <WidgetConfigModal widgetId={modal.widgetId} />;
+      return <WidgetConfigModal widgetId={modal.widgetId} kind={modal.kind} />;
     case 'share':
       return <ShareModal listId={modal.listId} />;
     case 'settings':
@@ -66,10 +73,11 @@ function ModalRouter({ modal }: { modal: ModalState }) {
 }
 
 function AppShell() {
-  const { data, notify } = useStore();
+  const { data, notify, syncStaleCalendarFeeds } = useStore();
   const [nav, setNav] = useState<NavTarget>({ kind: 'home' });
   const [navHistory, setNavHistory] = useState<NavTarget[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [selectedOccurrence, setSelectedOccurrence] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>('list');
   const [modal, setModal] = useState<ModalState | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -83,6 +91,32 @@ function AppShell() {
   });
 
   useReminders(data, notify);
+
+  // Auto-sync calendar feeds when the app opens, when it returns to the screen,
+  // and about once a day after that. Old or failed feeds are tried again.
+  const syncStaleRef = useRef(syncStaleCalendarFeeds);
+  syncStaleRef.current = syncStaleCalendarFeeds;
+  const hasFeedsRef = useRef(data.calendarFeeds.length > 0);
+  hasFeedsRef.current = data.calendarFeeds.length > 0;
+  useEffect(() => {
+    const run = () => {
+      if (!hasFeedsRef.current) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      void syncStaleRef.current();
+    };
+    run();
+    const id = window.setInterval(run, 30 * 60_000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') run();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('online', run);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('online', run);
+    };
+  }, []);
 
   useEffect(() => {
     const onLock = () => setLocked(true);
@@ -131,7 +165,10 @@ function AppShell() {
     return popped;
   }, []);
 
-  const openTask = useCallback((id: string | null) => setSelectedTaskId(id), []);
+  const openTask = useCallback((id: string | null, occurrenceDate: string | null = null) => {
+    setSelectedTaskId(id);
+    setSelectedOccurrence(id ? occurrenceDate : null);
+  }, []);
   const openModal = useCallback((next: ModalState) => setModal(next), []);
   const closeModal = useCallback(() => setModal(null), []);
 
@@ -231,6 +268,8 @@ function AppShell() {
         return <StatsView />;
       case 'guide':
         return <GuideView />;
+      case 'trash':
+        return <TrashView />;
       case 'account':
         return <AccountView />;
       default:
@@ -253,13 +292,16 @@ function AppShell() {
     <UiContext.Provider value={uiValue}>
       <div className="app">
         <TimerWatcher />
+        <ReminderPopup />
+        <FocusFinishPrompt />
+        <ReopenPrompt />
         <AndroidBridge />
         <Sidebar />
         <div className="app-main">
           <Topbar />
           <div className="app-body">
             <main className="main-area">{renderView()}</main>
-            {selectedExists && selectedTaskId && <TaskDetail key={selectedTaskId} taskId={selectedTaskId} />}
+            {selectedExists && selectedTaskId && <TaskDetail taskId={selectedTaskId} occurrenceDate={selectedOccurrence ?? undefined} />}
           </div>
         </div>
         {modal && <ModalRouter modal={modal} />}

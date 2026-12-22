@@ -20,6 +20,7 @@ import {
   Repeat2,
   Settings,
   Sparkles,
+  Trash2,
   Sun,
   Timer,
   TrendingUp,
@@ -28,9 +29,11 @@ import {
 import type { NavTarget } from '../types';
 import { smartCount, smartMeta } from '../lib/nav';
 import { currentUser, useStore } from '../lib/store';
+import { choreTaskIdSet } from '../lib/chores';
 import { useUi } from '../lib/ui';
 import { dateKey } from '../lib/date';
 import { hasPin, lockNow } from '../lib/lock';
+import { pruneTrash } from '../lib/trash';
 import { Logo } from './Logo';
 import { ListGlyph } from './ListIcon';
 import { Avatar } from './Avatar';
@@ -57,6 +60,7 @@ const TOOLS: { nav: NavTarget; label: string; icon: typeof Sun }[] = [
   { nav: { kind: 'loans' }, label: 'Borrowed & lent', icon: HandCoins },
   { nav: { kind: 'stats' }, label: 'Statistics', icon: TrendingUp },
   { nav: { kind: 'guide' }, label: 'Guide', icon: Sparkles },
+  { nav: { kind: 'trash' }, label: 'Trash', icon: Trash2 },
   { nav: { kind: 'account' }, label: 'My account', icon: User },
 ];
 
@@ -80,11 +84,16 @@ export function Sidebar() {
     clock = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit' }).format(now);
   }
 
-  const todayActive = data.tasks.filter((t) => !t.completed && t.dueDate && t.dueDate <= today).length;
-  const doneToday = data.tasks.filter((t) => t.completed && (t.completedAt ? dateKey(new Date(t.completedAt)) === today : t.dueDate === today)).length;
+  const choreIds = choreTaskIdSet(data.lists, data.tasks);
+  const normalTasks = data.tasks.filter((t) => !choreIds.has(t.id));
+  const choreLists = data.lists.filter((l) => l.chore);
+  const normalLists = data.lists.filter((l) => !l.chore);
+  const todayActive = normalTasks.filter((t) => !t.completed && t.dueDate && t.dueDate <= today).length;
+  const doneToday = normalTasks.filter((t) => t.completed && (t.completedAt ? dateKey(new Date(t.completedAt)) === today : t.dueDate === today)).length;
   const totalToday = todayActive + doneToday;
   const progress = totalToday === 0 ? 0 : Math.round((doneToday / totalToday) * 100);
   const me = currentUser(data);
+  const trashCount = pruneTrash(data.trash).length;
 
   const go = (target: NavTarget) => {
     navigate(target);
@@ -122,14 +131,14 @@ export function Sidebar() {
         </div>
 
         <div className="sidebar-scroll">
-          <nav className="nav-section" aria-label="Today home">
+          <nav className="nav-section" aria-label="Overview home">
             <button
               className={`nav-item ${nav.kind === 'home' ? 'is-active' : ''}`}
               onClick={() => go({ kind: 'home' })}
-              title="Tasks, habits, events and your next moment for today"
+              title="Tasks, habits, goals, events and your next moment for today"
             >
               <Sparkles size={17} strokeWidth={2} />
-              <span className="nav-label">Today</span>
+              <span className="nav-label">Overview</span>
             </button>
           </nav>
 
@@ -155,12 +164,45 @@ export function Sidebar() {
             </button>
           </div>
           <nav className="nav-section" aria-label="My lists">
-            {data.lists.map((list) => {
+            {normalLists.map((list) => {
               const target: NavTarget = { kind: 'list', id: list.id };
               const count = data.tasks.filter((t) => !t.completed && t.listId === list.id).length;
               return (
                 <div key={list.id} className={`nav-item-wrap ${isActive(target) ? 'is-active' : ''}`}>
                   <button className="nav-item nav-item-list" onClick={() => go(target)}>
+                    <span className="list-glyph" style={{ background: `${list.color}1c`, color: list.color }}>
+                      <ListGlyph name={list.icon} size={15} />
+                    </span>
+                    <span className="nav-label">{list.name}</span>
+                    {count > 0 && <span className="nav-count">{count}</span>}
+                  </button>
+                  <button
+                    className="nav-edit"
+                    onClick={() => openModal({ type: 'list', listId: list.id })}
+                    aria-label={`Edit ${list.name}`}
+                    title={`Edit ${list.name}`}
+                  >
+                    <MoreHorizontal size={15} />
+                  </button>
+                </div>
+              );
+            })}
+          </nav>
+
+          <div className="nav-heading">
+            <span>Chores</span>
+            <button className="mini-icon-btn" onClick={() => openModal({ type: 'list', chore: true })} aria-label="New chore list" title="New chore list">
+              <Plus size={15} />
+            </button>
+          </div>
+          <nav className="nav-section" aria-label="Chores">
+            {choreLists.length === 0 && <div className="nav-empty">No chore lists yet.</div>}
+            {choreLists.map((list) => {
+              const target: NavTarget = { kind: 'list', id: list.id };
+              const count = data.tasks.filter((t) => !t.completed && t.listId === list.id).length;
+              return (
+                <div key={list.id} className={`nav-item-wrap ${isActive(target) ? 'is-active' : ''}`}>
+                  <button className="nav-item nav-item-list" onClick={() => go(target)} title="Optional chores. Not counted in statistics.">
                     <span className="list-glyph" style={{ background: `${list.color}1c`, color: list.color }}>
                       <ListGlyph name={list.icon} size={15} />
                     </span>
@@ -208,6 +250,7 @@ export function Sidebar() {
                 <Icon size={17} strokeWidth={2} />
                 <span className="nav-label">{label}</span>
                 {target.kind === 'calendar' && <ChevronRight size={14} className="nav-chevron" />}
+                {target.kind === 'trash' && trashCount > 0 && <span className="nav-count">{trashCount}</span>}
               </button>
             ))}
           </nav>

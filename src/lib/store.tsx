@@ -10,6 +10,7 @@ import type {
   CourseMark,
   Profile,
   Collaborator,
+  RepeatScope,
   CountdownEvent,
   CustomFilter,
   DiaryEntry,
@@ -26,15 +27,20 @@ import type {
   Task,
   TaskList,
   Transaction,
+  TrashItem,
   WishItem,
 } from '../types';
 import { addDaysKey, dateKey, daysBetween, parseKey, prettyDay } from './date';
 import { habitCountTarget, habitDurationTarget, habitKind, habitRawValue, isGoal } from './habits';
 import { applyFeedOccurrences, expandIcs } from './ics';
-import { feedNameFromUrl, fetchIcsText, normalizeIcsUrl } from './calendarSync';
-import { APP_VERSION, createSeedData, defaultSettings } from './seed';
-import { maybeAutoBackup } from './backup';
-import { newSubtask, nextRepeatDateKey, repeatEveryValue, uid } from './tasks';
+import { feedNameFromUrl, feedsDueForSync, fetchIcsText, normalizeIcsUrl } from './calendarSync';
+import { APP_VERSION, CHORES_LIST, createSeedData, defaultSettings } from './seed';
+import { BACKUP_KEY, buildBackup, fileBackupDue, markFileBackup, maybeAutoBackup, readBackup } from './backup';
+import { isNative, saveBackupFileNative } from './android';
+import { hydrateMedia, hasMediaRefs, migrateLocalBackups, persistMediaRecords, pruneUnusedMedia, stripMediaData } from './mediaStore';
+import { newSubtask, nextRepeatForTask, repeatOccurrenceOn, uid } from './tasks';
+import { diaryTrashEntry, pruneTrash, restoreTrashById, restoreTrashEntries, taskTrashEntry, withTrashEntries } from './trash';
+import { dataHash, markPulledData, noteLocalChange, syncEnabled, syncWithWebDav, type SyncResult } from './sync';
 
 function mergeSettings(saved?: Partial<Settings> | null): Settings {
   return {
@@ -47,6 +53,63 @@ function mergeSettings(saved?: Partial<Settings> | null): Settings {
 
 const STORAGE_KEY = 'tempo.data.v3';
 const FIRED_KEY = 'tempo.reminders.fired';
+
+/** Save the workspace. If storage is full, drop Trash and retry so current work is kept. */
+function saveWorkspace(current: AppData): { data: AppData; droppedTrash: boolean } | null {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(current));
+    return { data: current, droppedTrash: false };
+  } catch {
+    const trimmed: AppData = { ...current, trash: [] };
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(trimmed));
+      return { data: trimmed, droppedTrash: true };
+    } catch {
+      // Local backups can take the space that current work needs.
+      try {
+        localStorage.removeItem(BACKUP_KEY);
+      } catch {
+        // ignore
+      }
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(trimmed));
+        return { data: trimmed, droppedTrash: true };
+      } catch {
+        return null;
+      }
+    }
+  }
+}
+
+/** Build a full workspace from imported or pulled data, with defaults for missing parts. */
+function prepareImportedData(obj: Partial<AppData>): AppData {
+  const next: AppData = {
+    ...createSeedData(),
+    ...obj,
+    lists: obj.lists && obj.lists.length > 0 ? (obj.lists.some((l) => l.chore || l.id === 'chores') ? obj.lists : [...obj.lists, CHORES_LIST]) : createSeedData().lists,
+    profile: obj.profile,
+    version: APP_VERSION,
+    settings: mergeSettings(obj.settings),
+    habits: obj.habits ?? [],
+    countdowns: obj.countdowns ?? [],
+    filters: obj.filters ?? [],
+    boards: obj.boards ?? [],
+    classes: obj.classes ?? [],
+    classRecords: obj.classRecords ?? [],
+    transactions: obj.transactions ?? [],
+    wishlist: obj.wishlist ?? [],
+    loans: obj.loans ?? [],
+    diaries: obj.diaries ?? [],
+    diaryFonts: obj.diaryFonts ?? [],
+    diaryFiles: obj.diaryFiles ?? [],
+    focusSessions: obj.focusSessions ?? [],
+    calendarFeeds: obj.calendarFeeds ?? [],
+    collaborators: obj.collaborators ?? [],
+    currentUserId: obj.currentUserId ?? 'u-alex',
+    trash: pruneTrash(obj.trash),
+  };
+  return syncMeCollaborator(next, next.profile);
+}
 
 function initialsOf(name: string, fallback = 'TM'): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -100,8 +163,14 @@ interface StoreValue {
   addTask: (input: Partial<Task> & { title: string }, silent?: boolean) => Task;
   updateTask: (id: string, patch: Partial<Task>) => void;
   toggleTask: (id: string) => void;
+  /** Complete one occurrence of a repeating task, even a future one on the timeline. */
+  toggleTaskOccurrence: (id: string, occurrenceDate: string, occurrenceIndex?: number) => void;
   /** Move a repeating task to its next date without completing it. */
   skipRepeatOccurrence: (id: string) => void;
+  /** Change one repeat day or this and future days. Returns the new task id when the series splits. */
+  updateTaskScoped: (id: string, patch: Partial<Task>, scope: RepeatScope, occurrenceDate: string) => string | null;
+  /** Delete one repeat day, this and future days, or the whole series. */
+  deleteTaskScoped: (id: string, scope: RepeatScope, occurrenceDate?: string) => void;
   markTaskWontDo: (id: string) => void;
   clearCompletedTasks: () => void;
   clearWontDoTasks: () => void;
@@ -128,8 +197,10 @@ interface StoreValue {
   addCalendarFeed: (input: { name?: string; url: string; listId: string }) => CalendarFeed;
   updateCalendarFeed: (id: string, patch: Partial<CalendarFeed>) => void;
   deleteCalendarFeed: (id: string) => void;
-  syncCalendarFeed: (id: string) => Promise<FeedSyncSummary>;
+  syncCalendarFeed: (id: string, options?: { silent?: boolean }) => Promise<FeedSyncSummary>;
   syncAllCalendarFeeds: () => Promise<FeedSyncSummary>;
+  /** Sync only feeds that are new, old (over a day) or failed over an hour ago. */
+  syncStaleCalendarFeeds: () => Promise<void>;
   addBoard: (name: string) => KanbanBoard;
   updateBoard: (id: string, patch: Partial<Pick<KanbanBoard, 'name' | 'description'>>) => void;
   deleteBoard: (id: string) => void;
@@ -161,6 +232,9 @@ interface StoreValue {
   updateDiary: (id: string, patch: Partial<DiaryEntry>) => void;
   deleteDiary: (id: string) => void;
   deleteDiaries: (ids: string[]) => void;
+  restoreTrash: (id: string) => void;
+  deleteTrash: (id: string) => void;
+  emptyTrash: () => void;
   addDiaryFont: (input: Pick<DiaryFontFile, 'name' | 'family' | 'dataUrl' | 'format'>) => DiaryFontFile;
   deleteDiaryFont: (id: string) => void;
   addDiaryFile: (input: Pick<Attachment, 'name' | 'type' | 'dataUrl' | 'thumb'>) => Attachment;
@@ -170,6 +244,8 @@ interface StoreValue {
   updateBudgets: (patch: Record<string, number>) => void;
   updateProfile: (patch: Partial<Profile>) => void;
   importData: (raw: unknown) => boolean;
+  /** Sync with the WebDAV folder now. Silent syncs skip toasts unless new data was loaded. */
+  syncCloudNow: (options?: { silent?: boolean }) => Promise<SyncResult>;
   resetData: () => void;
   clearData: () => void;
   notify: (message: string, tone?: ToastState['tone'], undo?: () => void) => void;
@@ -194,9 +270,13 @@ function loadData(): AppData {
               return seeded?.boardId ? { ...task, boardId: seeded.boardId, columnId: seeded.columnId } : task;
             })
           : parsed.tasks;
+        const migratedLists = migrating && !parsed.lists.some((l) => l.chore)
+          ? [...parsed.lists, CHORES_LIST]
+          : parsed.lists;
         const loaded: AppData = {
           ...parsed,
           version: APP_VERSION,
+          lists: migratedLists,
           tasks: migratedTasks,
           settings: mergeSettings(parsed.settings),
           habits: parsed.habits ?? [],
@@ -216,6 +296,7 @@ function loadData(): AppData {
           collaborators: parsed.collaborators ?? [],
           taskHistory: parsed.taskHistory ?? [],
           budgets: parsed.budgets ?? {},
+          trash: pruneTrash(parsed.trash),
         };
         return syncMeCollaborator(loaded, loaded.profile);
       }
@@ -247,11 +328,41 @@ export function currentUser(data: AppData): Collaborator | undefined {
 
 export function StoreProvider({ children }: { children: ReactNode }) {
   const [data, setData] = useState<AppData>(loadData);
+  // Wait for device files when the save holds tempo-media links, so images and fonts load fully.
+  const [ready, setReady] = useState(() => !hasMediaRefs(data));
   const [toast, setToast] = useState<ToastState | null>(null);
+  const saveSeq = useRef(0);
+  const lastPrune = useRef(0);
   const toastTimer = useRef<number | null>(null);
   const undoHistory = useRef<{ message: string; undo: () => void }[]>([]);
+  const syncTimer = useRef<number | null>(null);
+  const syncCloudRef = useRef<(options?: { silent?: boolean }) => Promise<SyncResult>>(() => Promise.resolve({ status: 'off', message: 'Cloud sync is off.' }));
+  const pulledSaveRef = useRef<string | null>(null);
   const dataRef = useRef(data);
   dataRef.current = data;
+
+  useEffect(() => {
+    // Load saved device files, then show the workspace.
+    let alive = true;
+    void (async () => {
+      // Old on-device backups held pictures inside localStorage. Move them to device files first.
+      await migrateLocalBackups();
+      const initial = dataRef.current;
+      if (hasMediaRefs(initial)) {
+        const hydrated = await hydrateMedia(initial);
+        if (!alive) return;
+        if (hydrated !== initial) {
+          dataRef.current = hydrated;
+          setData(hydrated);
+        }
+      }
+      if (alive) setReady(true);
+    })();
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
@@ -261,6 +372,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (parsed && parsed.version && Array.isArray(parsed.tasks)) {
           dataRef.current = parsed;
           setData(parsed);
+          void hydrateMedia(parsed).then((hydrated) => {
+            if (hydrated !== parsed && dataRef.current === parsed) {
+              dataRef.current = hydrated;
+              setData(hydrated);
+            }
+          });
         }
       } catch {
         // ignore a broken value from another tab
@@ -271,26 +388,111 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
+    if (!ready) return;
     // Save after a short pause so typing in long notes or diary entries stays smooth.
+    let cancelled = false;
     const timer = window.setTimeout(() => {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(dataRef.current));
+      void (async () => {
+        const seq = ++saveSeq.current;
+        const current = dataRef.current;
+        // Move large diary media to device files and keep links in the save.
+        const { clean, records } = stripMediaData(current);
+        let payload = clean;
+        let mediaFailed = false;
+        if (records.length > 0) {
+          const ok = await persistMediaRecords(records);
+          if (cancelled) return;
+          if (!ok) {
+            mediaFailed = true;
+            payload = current;
+          }
+        }
+        // A newer edit started its own save while files were written. Let that save win.
+        if (seq !== saveSeq.current) return;
+        const saved = saveWorkspace(payload);
+        if (!saved) {
+          setToast({ id: Date.now(), message: 'Storage is full. Remove a large attachment or export a backup.', tone: 'warning' });
+          return;
+        }
+        if (saved.droppedTrash) {
+          const trimmed: AppData = { ...current, trash: [] };
+          dataRef.current = trimmed;
+          setData(trimmed);
+          setToast({ id: Date.now(), message: 'Storage was full. Tempo emptied Trash to save your latest changes.', tone: 'warning' });
+        } else if (mediaFailed) {
+          setToast({ id: Date.now(), message: 'Could not save files to device storage. Storage may be full.', tone: 'warning' });
+        }
         // Keep a recent automatic backup. It runs at most twice a day.
         maybeAutoBackup(dataRef.current);
-      } catch {
-        setToast({ id: Date.now(), message: 'Storage is full. Remove a large attachment or export a backup.', tone: 'warning' });
-      }
+        // Remove device files that no longer belong to the workspace or a local backup.
+        const now = Date.now();
+        if (now - lastPrune.current > 60_000) {
+          lastPrune.current = now;
+          void pruneUnusedMedia(dataRef.current);
+        }
+        // On Android, also keep one backup file in Downloads/Tempo, at most once a day.
+        if (isNative() && fileBackupDue()) {
+          const backupJson = JSON.stringify(buildBackup(dataRef.current));
+          void saveBackupFileNative('tempo-autobackup.json', backupJson).then((savedFile) => {
+            if (savedFile) markFileBackup();
+          });
+        }
+        // Cloud sync: send changes a few seconds after the last edit.
+        if (syncEnabled()) {
+          // Ignore the save that runs right after a cloud pull. It is not a local edit.
+          if (pulledSaveRef.current !== null) {
+            const expected = pulledSaveRef.current;
+            pulledSaveRef.current = null;
+            if (dataHash(dataRef.current) === expected) return;
+          }
+          noteLocalChange(dataRef.current);
+          if (syncTimer.current) window.clearTimeout(syncTimer.current);
+          syncTimer.current = window.setTimeout(() => {
+            syncTimer.current = null;
+            void syncCloudRef.current({ silent: true });
+          }, 4000);
+        }
+      })();
     }, 350);
-    return () => window.clearTimeout(timer);
-  }, [data]);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [data, ready]);
+
+  useEffect(() => {
+    // Sync again when the network comes back or the app returns to the screen.
+    const resync = () => {
+      if (!syncEnabled()) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (syncTimer.current) {
+        window.clearTimeout(syncTimer.current);
+        syncTimer.current = null;
+      }
+      noteLocalChange(dataRef.current);
+      void syncCloudRef.current({ silent: true });
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') resync();
+    };
+    window.addEventListener('online', resync);
+    window.addEventListener('focus', onVisible);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener('online', resync);
+      window.removeEventListener('focus', onVisible);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
 
   useEffect(() => {
     const flush = () => {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(dataRef.current));
-      } catch {
-        // Storage failures are reported by the debounced save.
-      }
+      const current = dataRef.current;
+      const { clean, records } = stripMediaData(current);
+      // Start any file writes right away. They normally finish long before the page closes.
+      if (records.length > 0) void persistMediaRecords(records);
+      const saved = saveWorkspace(clean);
+      if (saved && saved.droppedTrash) dataRef.current = { ...current, trash: [] };
     };
     window.addEventListener('pagehide', flush);
     window.addEventListener('beforeunload', flush);
@@ -370,7 +572,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (target && timeChanged) {
         const date = patch.dueDate ?? target.dueDate;
         const time = patch.dueTime ?? target.dueTime;
-        next = recordHistory(next, { taskId: id, title: target.title, action: 'moved', detail: `${date ?? 'No date'}${time ? ` ${time}` : ''}` });
+                  next = recordHistory(next, { taskId: id, listId: target.listId, title: target.title, action: 'moved', detail: `${date ?? 'No date'}${time ? ` ${time}` : ''}` });
       }
       return next;
     });
@@ -395,32 +597,80 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const baseDue = task.repeatAnchorDate ?? task.dueDate ?? todayKey;
       // Never land on a date that is still missed or before the current task.
       const afterKey = task.dueDate && task.dueDate > todayKey ? task.dueDate : todayKey;
-      const nextDue = nextRepeatDateKey(task.repeat, baseDue, repeatEveryValue(task.repeatEvery), afterKey, task.repeatDays);
-      const diff = task.dueDate ? daysBetween(task.dueDate, nextDue) : 0;
-      next = {
-        ...task,
-        id: uid('task'),
-        completed: false,
-        completedAt: undefined,
-        dueDate: nextDue,
-        repeatAnchorDate: undefined,
-        startDate: task.startDate ? addDaysKey(task.startDate, diff) : undefined,
-        endDate: task.endDate ? addDaysKey(task.endDate, diff) : undefined,
-        subtasks: task.subtasks.map((s) => ({ ...s, done: false })),
-        comments: [],
-        createdAt: completedAt,
-        order: current.tasks.reduce((max, t) => Math.max(max, t.order), 0) + 1,
-      };
+      const nextInfo = nextRepeatForTask(task, baseDue, afterKey);
+      if (nextInfo) {
+        const nextDue = nextInfo.date;
+        const diff = task.dueDate ? daysBetween(task.dueDate, nextDue) : 0;
+        next = {
+          ...task,
+          id: uid('task'),
+          completed: false,
+          completedAt: undefined,
+          dueDate: nextDue,
+          repeatAnchorDate: undefined,
+          repeatIndex: nextInfo.index,
+          startDate: task.startDate ? addDaysKey(task.startDate, diff) : undefined,
+          endDate: task.endDate ? addDaysKey(task.endDate, diff) : undefined,
+          subtasks: task.subtasks.map((s) => ({ ...s, done: false })),
+          comments: [],
+          createdAt: completedAt,
+          order: current.tasks.reduce((max, t) => Math.max(max, t.order), 0) + 1,
+        };
+      }
     }
 
     setData((prev) => {
       const updated = prev.tasks.map((t) => (t.id === id ? { ...t, completed: true, completedAt } : t));
       const withTasks: AppData = { ...prev, tasks: next ? [...updated, next] : updated };
-      return recordHistory(withTasks, { taskId: id, title: task.title, action: 'completed' });
+      return recordHistory(withTasks, { taskId: id, listId: task.listId, title: task.title, action: 'completed' });
     });
 
     if (next?.dueDate) notify(`Nice work. Next repeat: ${prettyDay(next.dueDate)}`, 'success');
   }, [notify, updateTask]);
+
+  const toggleTaskOccurrence = useCallback<StoreValue['toggleTaskOccurrence']>((id, occurrenceDate, occurrenceIndex) => {
+    const current = dataRef.current;
+    const task = current.tasks.find((t) => t.id === id);
+    if (!task) return;
+    if (task.completed || task.wontDo || task.repeat === 'none' || !task.dueDate || occurrenceDate === task.dueDate) {
+      toggleTask(id);
+      return;
+    }
+    const completedAt = new Date().toISOString();
+    const diff = daysBetween(task.dueDate, occurrenceDate);
+    const index = occurrenceIndex ?? task.repeatIndex ?? 1;
+    const completedCopy: Task = {
+      ...task,
+      id: uid('task'),
+      completed: true,
+      completedAt,
+      dueDate: occurrenceDate,
+      repeatAnchorDate: undefined,
+      repeatIndex: index,
+      startDate: task.startDate ? addDaysKey(task.startDate, diff) : undefined,
+      endDate: task.endDate ? addDaysKey(task.endDate, diff) : undefined,
+      order: current.tasks.reduce((max, t) => Math.max(max, t.order), 0) + 1,
+    };
+    const baseDue = task.repeatAnchorDate ?? task.dueDate;
+    const nextInfo = nextRepeatForTask({ ...task, repeatIndex: index }, baseDue, occurrenceDate);
+    setData((prev) => {
+      const updated = prev.tasks.map((t) => {
+        if (t.id !== id || !nextInfo) return t;
+        const shift = task.dueDate ? daysBetween(task.dueDate, nextInfo.date) : 0;
+        return {
+          ...t,
+          dueDate: nextInfo.date,
+          repeatAnchorDate: undefined,
+          repeatIndex: nextInfo.index,
+          startDate: task.startDate ? addDaysKey(task.startDate, shift) : undefined,
+          endDate: task.endDate ? addDaysKey(task.endDate, shift) : undefined,
+        };
+      });
+      const withTasks: AppData = { ...prev, tasks: [completedCopy, ...updated] };
+      return recordHistory(withTasks, { taskId: id, listId: task.listId, title: task.title, action: 'completed', detail: occurrenceDate });
+    });
+    notify(`Completed ${prettyDay(occurrenceDate)}${nextInfo ? `. Next repeat: ${prettyDay(nextInfo.date)}` : ''}`, 'success');
+  }, [notify, toggleTask]);
 
   const skipRepeatOccurrence = useCallback<StoreValue['skipRepeatOccurrence']>((id) => {
     const task = dataRef.current.tasks.find((t) => t.id === id);
@@ -428,16 +678,139 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const todayKey = dateKey();
     const baseDue = task.repeatAnchorDate ?? task.dueDate ?? todayKey;
     const afterKey = task.dueDate && task.dueDate > todayKey ? task.dueDate : todayKey;
-    const nextDue = nextRepeatDateKey(task.repeat, baseDue, repeatEveryValue(task.repeatEvery), afterKey, task.repeatDays);
+    const nextInfo = nextRepeatForTask(task, baseDue, afterKey);
+    if (!nextInfo) {
+      notify('This is the last repeat of this task.', 'warning');
+      return;
+    }
+    const nextDue = nextInfo.date;
     const diff = task.dueDate ? daysBetween(task.dueDate, nextDue) : 0;
-    setData((prev) => recordHistory(prev, { taskId: id, title: task.title, action: 'skipped', detail: `Next: ${nextDue}` }));
+    setData((prev) => recordHistory(prev, { taskId: id, listId: task.listId, title: task.title, action: 'skipped', detail: `Next: ${nextDue}` }));
     updateTask(id, {
       dueDate: nextDue,
       repeatAnchorDate: undefined,
+      repeatIndex: nextInfo.index,
       startDate: task.startDate ? addDaysKey(task.startDate, diff) : undefined,
       endDate: task.endDate ? addDaysKey(task.endDate, diff) : undefined,
     });
     notify(`Skipped this time. Next: ${prettyDay(nextDue)}`, 'success');
+  }, [notify, updateTask]);
+
+  const updateTaskScoped = useCallback<StoreValue['updateTaskScoped']>((id, patch, scope, occurrenceDate) => {
+    const current = dataRef.current;
+    const task = current.tasks.find((t) => t.id === id);
+    if (!task || task.repeat === 'none' || !task.dueDate || !occurrenceDate) {
+      updateTask(id, patch);
+      return null;
+    }
+    // “This and future” from the first remaining day is the whole series.
+    if (scope !== 'one' && (scope === 'series' || occurrenceDate <= task.dueDate)) {
+      updateTask(id, patch);
+      return null;
+    }
+    const maxOrder = current.tasks.reduce((max, t) => Math.max(max, t.order), 0) + 1;
+    const diff = daysBetween(task.dueDate, occurrenceDate);
+    const index = repeatOccurrenceOn(task, occurrenceDate)?.index ?? task.repeatIndex ?? 1;
+
+    if (scope === 'one') {
+      // Only this day changes: it becomes a single task and the series hides this date.
+      const clean: Partial<Task> = { ...patch };
+      delete clean.repeat;
+      delete clean.repeatEvery;
+      delete clean.repeatDays;
+      delete clean.repeatAnchorDate;
+      delete clean.repeatUntil;
+      delete clean.repeatCount;
+      delete clean.repeatIndex;
+      delete clean.repeatExceptions;
+      const nextInfo = occurrenceDate === task.dueDate
+        ? nextRepeatForTask(task, task.repeatAnchorDate ?? task.dueDate, occurrenceDate)
+        : null;
+      if (occurrenceDate === task.dueDate && !nextInfo) {
+        // Last repeat day: it becomes a single task in place.
+        updateTask(id, {
+          ...clean,
+          repeat: 'none',
+          repeatEvery: undefined,
+          repeatDays: undefined,
+          repeatAnchorDate: undefined,
+          repeatUntil: undefined,
+          repeatCount: undefined,
+          repeatIndex: undefined,
+          repeatExceptions: undefined,
+        });
+        notify(`Changed only ${prettyDay(occurrenceDate)}. This was the last repeat.`, 'success');
+        return null;
+      }
+      const copy: Task = {
+        ...task,
+        ...clean,
+        id: uid('task'),
+        dueDate: clean.dueDate ?? occurrenceDate,
+        startDate: clean.startDate ?? (task.startDate ? addDaysKey(task.startDate, diff) : undefined),
+        endDate: clean.endDate ?? (task.endDate ? addDaysKey(task.endDate, diff) : undefined),
+        repeat: 'none',
+        repeatEvery: undefined,
+        repeatDays: undefined,
+        repeatAnchorDate: undefined,
+        repeatUntil: undefined,
+        repeatCount: undefined,
+        repeatIndex: undefined,
+        repeatExceptions: undefined,
+        completed: false,
+        completedAt: undefined,
+        wontDo: false,
+        wontDoAt: undefined,
+        createdAt: new Date().toISOString(),
+        order: maxOrder,
+      };
+      let headPatch: Partial<Task>;
+      if (occurrenceDate === task.dueDate && nextInfo) {
+        const shift = daysBetween(task.dueDate, nextInfo.date);
+        headPatch = {
+          dueDate: nextInfo.date,
+          repeatAnchorDate: undefined,
+          repeatIndex: nextInfo.index,
+          startDate: task.startDate ? addDaysKey(task.startDate, shift) : undefined,
+          endDate: task.endDate ? addDaysKey(task.endDate, shift) : undefined,
+        };
+      } else {
+        headPatch = { repeatExceptions: [...(task.repeatExceptions ?? []), occurrenceDate] };
+      }
+      setData((prev) => ({
+        ...prev,
+        tasks: [...prev.tasks.map((t) => (t.id === id ? { ...t, ...headPatch } : t)), copy],
+      }));
+      notify(`Changed only ${prettyDay(occurrenceDate)}`, 'success');
+      return copy.id;
+    }
+
+    // “This and future days”: the old series stops before this date, a new series starts here.
+    const endBefore = addDaysKey(occurrenceDate, -1);
+    const originalUntil = task.repeatUntil && task.repeatUntil < endBefore ? task.repeatUntil : endBefore;
+    const copy: Task = {
+      ...task,
+      ...patch,
+      id: uid('task'),
+      dueDate: patch.dueDate ?? occurrenceDate,
+      startDate: patch.startDate ?? (task.startDate ? addDaysKey(task.startDate, diff) : undefined),
+      endDate: patch.endDate ?? (task.endDate ? addDaysKey(task.endDate, diff) : undefined),
+      repeatAnchorDate: undefined,
+      repeatExceptions: undefined,
+      repeatIndex: index,
+      completed: false,
+      completedAt: undefined,
+      wontDo: false,
+      wontDoAt: undefined,
+      createdAt: new Date().toISOString(),
+      order: maxOrder,
+    };
+    setData((prev) => ({
+      ...prev,
+      tasks: [...prev.tasks.map((t) => (t.id === id ? { ...t, repeatUntil: originalUntil } : t)), copy],
+    }));
+    notify(`Changed ${prettyDay(occurrenceDate)} and later repeats`, 'success');
+    return copy.id;
   }, [notify, updateTask]);
 
   const markTaskWontDo = useCallback<StoreValue['markTaskWontDo']>((id) => {
@@ -447,32 +820,128 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         ...prev,
         tasks: prev.tasks.map((t) => (t.id === id ? { ...t, wontDo: true, wontDoAt: new Date().toISOString(), completed: false, completedAt: undefined } : t)),
       };
-      return target ? recordHistory(withTasks, { taskId: id, title: target.title, action: 'wontdo' }) : withTasks;
+      return target ? recordHistory(withTasks, { taskId: id, listId: target.listId, title: target.title, action: 'wontdo' }) : withTasks;
     });
     notify('Task marked as won\'t do', 'warning');
   }, [notify]);
 
   const clearCompletedTasks = useCallback<StoreValue['clearCompletedTasks']>(() => {
-    setData((prev) => ({ ...prev, tasks: prev.tasks.filter((t) => !t.completed) }));
-    notify('Completed tasks cleared');
+    const removed = dataRef.current.tasks.filter((t) => t.completed);
+    if (removed.length === 0) {
+      notify('No completed tasks to clear');
+      return;
+    }
+    const entries = removed.map((t) => taskTrashEntry(t));
+    setData((prev) => ({
+      ...prev,
+      tasks: prev.tasks.filter((t) => !t.completed),
+      trash: withTrashEntries(prev.trash, entries),
+    }));
+    notify(
+      removed.length === 1 ? 'Completed task moved to Trash' : `${removed.length} completed tasks moved to Trash`,
+      'default',
+      () => setData((prev) => restoreTrashEntries(prev, entries)),
+    );
   }, [notify]);
 
   const clearWontDoTasks = useCallback<StoreValue['clearWontDoTasks']>(() => {
-    setData((prev) => ({ ...prev, tasks: prev.tasks.filter((t) => !t.wontDo) }));
-    notify('Won\'t do tasks cleared');
+    const removed = dataRef.current.tasks.filter((t) => t.wontDo);
+    if (removed.length === 0) {
+      notify('No won\'t do tasks to clear');
+      return;
+    }
+    const entries = removed.map((t) => taskTrashEntry(t));
+    setData((prev) => ({
+      ...prev,
+      tasks: prev.tasks.filter((t) => !t.wontDo),
+      trash: withTrashEntries(prev.trash, entries),
+    }));
+    notify(
+      removed.length === 1 ? 'Won\'t do task moved to Trash' : `${removed.length} won\'t do tasks moved to Trash`,
+      'default',
+      () => setData((prev) => restoreTrashEntries(prev, entries)),
+    );
   }, [notify]);
 
   const deleteTask = useCallback<StoreValue['deleteTask']>((id) => {
-    setData((prev) => ({ ...prev, tasks: prev.tasks.filter((t) => t.id !== id) }));
-    notify('Task deleted');
+    const task = dataRef.current.tasks.find((t) => t.id === id);
+    if (!task) return;
+    const entry = taskTrashEntry(task);
+    setData((prev) => ({
+      ...prev,
+      tasks: prev.tasks.filter((t) => t.id !== id),
+      trash: withTrashEntries(prev.trash, [entry]),
+    }));
+    notify('Task moved to Trash', 'default', () => setData((prev) => restoreTrashEntries(prev, [entry])));
   }, [notify]);
 
   const deleteTasks = useCallback<StoreValue['deleteTasks']>((ids) => {
     if (ids.length === 0) return;
     const set = new Set(ids);
-    setData((prev) => ({ ...prev, tasks: prev.tasks.filter((t) => !set.has(t.id)) }));
-    notify(ids.length === 1 ? 'Task deleted' : `${ids.length} tasks deleted`);
+    const removed = dataRef.current.tasks.filter((t) => set.has(t.id));
+    if (removed.length === 0) return;
+    const entries: TrashItem[] = removed.map((t) => taskTrashEntry(t));
+    setData((prev) => ({
+      ...prev,
+      tasks: prev.tasks.filter((t) => !set.has(t.id)),
+      trash: withTrashEntries(prev.trash, entries),
+    }));
+    notify(
+      removed.length === 1 ? 'Task moved to Trash' : `${removed.length} tasks moved to Trash`,
+      'default',
+      () => setData((prev) => restoreTrashEntries(prev, entries)),
+    );
   }, [notify]);
+
+  const deleteTaskScoped = useCallback<StoreValue['deleteTaskScoped']>((id, scope, occurrenceDate) => {
+    const current = dataRef.current;
+    const task = current.tasks.find((t) => t.id === id);
+    if (!task || task.repeat === 'none' || !task.dueDate || !occurrenceDate || scope === 'series') {
+      deleteTask(id);
+      return;
+    }
+    const date = occurrenceDate;
+    if (scope === 'future') {
+      if (date <= task.dueDate) {
+        deleteTask(id);
+        return;
+      }
+      const previousUntil = task.repeatUntil;
+      const endBefore = addDaysKey(date, -1);
+      const originalUntil = previousUntil && previousUntil < endBefore ? previousUntil : endBefore;
+      updateTask(id, { repeatUntil: originalUntil });
+      notify(`Removed ${prettyDay(date)} and later repeats`, 'default', () => updateTask(id, { repeatUntil: previousUntil }));
+      return;
+    }
+    // One day only.
+    if (date === task.dueDate) {
+      const nextInfo = nextRepeatForTask(task, task.repeatAnchorDate ?? task.dueDate, date);
+      if (!nextInfo) {
+        deleteTask(id);
+        return;
+      }
+      const shift = daysBetween(task.dueDate, nextInfo.date);
+      const previous: Partial<Task> = {
+        dueDate: task.dueDate,
+        repeatAnchorDate: task.repeatAnchorDate,
+        repeatIndex: task.repeatIndex,
+        startDate: task.startDate,
+        endDate: task.endDate,
+      };
+      updateTask(id, {
+        dueDate: nextInfo.date,
+        repeatAnchorDate: undefined,
+        repeatIndex: nextInfo.index,
+        startDate: task.startDate ? addDaysKey(task.startDate, shift) : undefined,
+        endDate: task.endDate ? addDaysKey(task.endDate, shift) : undefined,
+      });
+      notify(`Removed ${prettyDay(date)}`, 'default', () => updateTask(id, previous));
+      return;
+    }
+    const previous = task.repeatExceptions;
+    updateTask(id, { repeatExceptions: [...(task.repeatExceptions ?? []), date] });
+    notify(`Removed ${prettyDay(date)}`, 'default', () => updateTask(id, { repeatExceptions: previous }));
+  }, [deleteTask, notify, updateTask]);
 
   const completeTasks = useCallback<StoreValue['completeTasks']>((ids) => {
     if (ids.length === 0) return;
@@ -528,13 +997,28 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const deleteList = useCallback<StoreValue['deleteList']>((id) => {
     if (id === 'inbox') return;
+    const current = dataRef.current;
+    const list = current.lists.find((l) => l.id === id);
+    if (!list) return;
+    const movedIds = current.tasks.filter((t) => t.listId === id).map((t) => t.id);
+    const filterIds = current.filters.filter((f) => f.listIds.includes(id)).map((f) => f.id);
     setData((prev) => ({
       ...prev,
       lists: prev.lists.filter((l) => l.id !== id),
       tasks: prev.tasks.map((t) => (t.listId === id ? { ...t, listId: 'inbox' } : t)),
       filters: prev.filters.map((f) => ({ ...f, listIds: f.listIds.filter((lid) => lid !== id) })),
     }));
-    notify('List deleted. Its tasks moved to Inbox.');
+    notify('List deleted. Its tasks moved to Inbox.', 'default', () => setData((prev) => {
+      if (prev.lists.some((l) => l.id === id)) return prev;
+      const moved = new Set(movedIds);
+      const filterSet = new Set(filterIds);
+      return {
+        ...prev,
+        lists: [...prev.lists, list],
+        tasks: prev.tasks.map((t) => (moved.has(t.id) && t.listId === 'inbox' ? { ...t, listId: id } : t)),
+        filters: prev.filters.map((f) => (filterSet.has(f.id) && !f.listIds.includes(id) ? { ...f, listIds: [...f.listIds, id] } : f)),
+      };
+    }));
   }, [notify]);
 
   const addFilter = useCallback<StoreValue['addFilter']>((input) => {
@@ -550,8 +1034,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [notify]);
 
   const deleteFilter = useCallback<StoreValue['deleteFilter']>((id) => {
+    const filter = dataRef.current.filters.find((f) => f.id === id);
     setData((prev) => ({ ...prev, filters: prev.filters.filter((f) => f.id !== id) }));
-    notify('Filter deleted');
+    notify('Filter deleted', 'default', filter ? () => setData((prev) => (prev.filters.some((f) => f.id === filter.id) ? prev : { ...prev, filters: [...prev.filters, filter] })) : undefined);
   }, [notify]);
 
   const addHabit = useCallback<StoreValue['addHabit']>((input) => {
@@ -566,8 +1051,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const deleteHabit = useCallback<StoreValue['deleteHabit']>((id) => {
+    const habit = dataRef.current.habits.find((h) => h.id === id);
     setData((prev) => ({ ...prev, habits: prev.habits.filter((h) => h.id !== id) }));
-    notify('Habit deleted');
+    notify('Habit deleted', 'default', habit ? () => setData((prev) => (prev.habits.some((h) => h.id === habit.id) ? prev : { ...prev, habits: [...prev.habits, habit] })) : undefined);
   }, [notify]);
 
   const toggleHabit = useCallback<StoreValue['toggleHabit']>((id, key) => {
@@ -647,8 +1133,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const deleteCountdown = useCallback<StoreValue['deleteCountdown']>((id) => {
+    const event = dataRef.current.countdowns.find((c) => c.id === id);
     setData((prev) => ({ ...prev, countdowns: prev.countdowns.filter((c) => c.id !== id) }));
-    notify('Countdown removed');
+    notify('Countdown removed', 'default', event ? () => setData((prev) => (prev.countdowns.some((c) => c.id === event.id) ? prev : { ...prev, countdowns: [...prev.countdowns, event] })) : undefined);
   }, [notify]);
 
   const addCalendarFeed = useCallback<StoreValue['addCalendarFeed']>((input) => {
@@ -679,7 +1166,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     notify('Calendar removed');
   }, [notify]);
 
-  const syncCalendarFeed = useCallback<StoreValue['syncCalendarFeed']>(async (id) => {
+  const syncCalendarFeed = useCallback<StoreValue['syncCalendarFeed']>(async (id, options) => {
     const feed = dataRef.current.calendarFeeds.find((f) => f.id === id);
     if (!feed) return { ok: false, message: 'Calendar not found.' };
     try {
@@ -699,24 +1186,27 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           ...prev,
           tasks: merged.tasks,
           calendarFeeds: prev.calendarFeeds.map((f) =>
-            f.id === id ? { ...f, lastSyncedAt: syncedAt, lastError: undefined, eventCount: occurrences.length } : f,
+            f.id === id ? { ...f, lastSyncedAt: syncedAt, lastAttemptAt: syncedAt, lastError: undefined, eventCount: occurrences.length } : f,
           ),
         };
       });
-      notify(
-        occurrences.length === 0
-          ? `“${feed.name}” has no events in the next 90 days`
-          : `“${feed.name}” synced · ${occurrences.length} ${occurrences.length === 1 ? 'event' : 'events'}${added ? ` · ${added} new task${added === 1 ? '' : 's'}` : ''}`,
-        'success',
-      );
+      if (!options?.silent) {
+        notify(
+          occurrences.length === 0
+            ? `“${feed.name}” has no events in the next 90 days`
+            : `“${feed.name}” synced · ${occurrences.length} ${occurrences.length === 1 ? 'event' : 'events'}${added ? ` · ${added} new task${added === 1 ? '' : 's'}` : ''}`,
+          'success',
+        );
+      }
       return { ok: true, count: occurrences.length, added, updated, removed };
     } catch (error) {
       const message = error instanceof Error && error.message ? error.message : 'Could not load that calendar link.';
+      const attemptedAt = new Date().toISOString();
       setData((prev) => ({
         ...prev,
-        calendarFeeds: prev.calendarFeeds.map((f) => (f.id === id ? { ...f, lastError: message } : f)),
+        calendarFeeds: prev.calendarFeeds.map((f) => (f.id === id ? { ...f, lastError: message, lastAttemptAt: attemptedAt } : f)),
       }));
-      notify(message, 'warning');
+      if (!options?.silent) notify(message, 'warning');
       return { ok: false, message };
     }
   }, [notify]);
@@ -744,6 +1234,40 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return { ok: failed === 0, reached, failed, added, updated };
   }, [notify, syncCalendarFeed]);
 
+  const syncStaleCalendarFeeds = useCallback<StoreValue['syncStaleCalendarFeeds']>(async () => {
+    const due = feedsDueForSync(dataRef.current.calendarFeeds);
+    if (due.length === 0) return;
+    let reached = 0;
+    let failed = 0;
+    let added = 0;
+    let updated = 0;
+    let firstError = '';
+    for (const feed of due) {
+      const result = await syncCalendarFeed(feed.id, { silent: true });
+      if (result.ok) {
+        reached += 1;
+        added += result.added ?? 0;
+        updated += result.updated ?? 0;
+      } else {
+        failed += 1;
+        firstError = firstError || result.message || '';
+      }
+    }
+    if (failed > 0) {
+      notify(
+        `${failed} calendar ${failed === 1 ? 'feed' : 'feeds'} could not sync${firstError ? `: ${firstError}` : '.'}`,
+        'warning',
+      );
+    } else if (added > 0 || updated > 0) {
+      notify(
+        `Calendar auto-sync: ${added} new${updated ? `, ${updated} updated` : ''} ${added + updated === 1 ? 'task' : 'tasks'}.`,
+        'success',
+      );
+    } else if (reached > 0) {
+      notify(`${reached} calendar ${reached === 1 ? 'feed is' : 'feeds are'} up to date.`, 'success');
+    }
+  }, [notify, syncCalendarFeed]);
+
   const columnColors = ['#4f6ef7', '#0e9f76', '#d98a12', '#8b5cf6', '#ef7a6b', '#64748b'];
 
   const addBoard = useCallback<StoreValue['addBoard']>((name) => {
@@ -768,12 +1292,25 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const deleteBoard = useCallback<StoreValue['deleteBoard']>((id) => {
+    const current = dataRef.current;
+    const board = current.boards.find((b) => b.id === id);
+    const placed = current.tasks
+      .filter((t) => t.boardId === id)
+      .map((t) => ({ id: t.id, columnId: t.columnId }));
     setData((prev) => ({
       ...prev,
       boards: prev.boards.filter((b) => b.id !== id),
       tasks: prev.tasks.map((t) => (t.boardId === id ? { ...t, boardId: undefined, columnId: undefined } : t)),
     }));
-    notify('Board deleted. Its cards stay in your task lists.');
+    notify('Board deleted. Its cards stay in your task lists.', 'default', board ? () => setData((prev) => {
+      if (prev.boards.some((b) => b.id === id)) return prev;
+      const cols = new Map(placed.map((p) => [p.id, p.columnId]));
+      return {
+        ...prev,
+        boards: [...prev.boards, board],
+        tasks: prev.tasks.map((t) => (cols.has(t.id) && !t.boardId ? { ...t, boardId: id, columnId: cols.get(t.id) } : t)),
+      };
+    }) : undefined);
   }, [notify]);
 
   const addBoardColumn = useCallback<StoreValue['addBoardColumn']>((boardId, title) => {
@@ -1028,15 +1565,53 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const deleteDiary = useCallback<StoreValue['deleteDiary']>((id) => {
-    setData((prev) => ({ ...prev, diaries: prev.diaries.filter((d) => d.id !== id) }));
-    notify('Diary entry deleted');
+    const entry = dataRef.current.diaries.find((d) => d.id === id);
+    if (!entry) return;
+    const trashEntry = diaryTrashEntry(entry);
+    setData((prev) => ({
+      ...prev,
+      diaries: prev.diaries.filter((d) => d.id !== id),
+      trash: withTrashEntries(prev.trash, [trashEntry]),
+    }));
+    notify('Diary entry moved to Trash', 'default', () => setData((prev) => restoreTrashEntries(prev, [trashEntry])));
   }, [notify]);
 
   const deleteDiaries = useCallback<StoreValue['deleteDiaries']>((ids) => {
     if (ids.length === 0) return;
     const set = new Set(ids);
-    setData((prev) => ({ ...prev, diaries: prev.diaries.filter((d) => !set.has(d.id)) }));
-    notify(ids.length === 1 ? 'Diary entry deleted' : `${ids.length} diary entries deleted`);
+    const removed = dataRef.current.diaries.filter((d) => set.has(d.id));
+    if (removed.length === 0) return;
+    const entries: TrashItem[] = removed.map((d) => diaryTrashEntry(d));
+    setData((prev) => ({
+      ...prev,
+      diaries: prev.diaries.filter((d) => !set.has(d.id)),
+      trash: withTrashEntries(prev.trash, entries),
+    }));
+    notify(
+      removed.length === 1 ? 'Diary entry moved to Trash' : `${removed.length} diary entries moved to Trash`,
+      'default',
+      () => setData((prev) => restoreTrashEntries(prev, entries)),
+    );
+  }, [notify]);
+
+  const restoreTrash = useCallback<StoreValue['restoreTrash']>((id) => {
+    const entry = pruneTrash(dataRef.current.trash).find((t) => t.id === id);
+    if (!entry) {
+      notify('That item is no longer in Trash', 'warning');
+      return;
+    }
+    setData((prev) => restoreTrashById(prev, id));
+    notify(entry.kind === 'task' ? 'Task restored from Trash' : 'Diary entry restored from Trash', 'success');
+  }, [notify]);
+
+  const deleteTrash = useCallback<StoreValue['deleteTrash']>((id) => {
+    setData((prev) => ({ ...prev, trash: pruneTrash(prev.trash).filter((t) => t.id !== id) }));
+    notify('Removed from Trash');
+  }, [notify]);
+
+  const emptyTrash = useCallback<StoreValue['emptyTrash']>(() => {
+    setData((prev) => ({ ...prev, trash: [] }));
+    notify('Trash emptied');
   }, [notify]);
 
   const addDiaryFont = useCallback<StoreValue['addDiaryFont']>((input) => {
@@ -1077,8 +1652,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [notify]);
 
   const deleteTransaction = useCallback<StoreValue['deleteTransaction']>((id) => {
+    const tx = dataRef.current.transactions.find((t) => t.id === id);
     setData((prev) => ({ ...prev, transactions: prev.transactions.filter((t) => t.id !== id) }));
-    notify('Transaction removed');
+    notify('Transaction removed', 'default', tx ? () => setData((prev) => (prev.transactions.some((t) => t.id === tx.id) ? prev : { ...prev, transactions: [tx, ...prev.transactions] })) : undefined);
   }, [notify]);
 
   const addWish = useCallback<StoreValue['addWish']>((input) => {
@@ -1115,8 +1691,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const deleteWish = useCallback<StoreValue['deleteWish']>((id) => {
+    const wish = dataRef.current.wishlist.find((w) => w.id === id);
     setData((prev) => ({ ...prev, wishlist: prev.wishlist.filter((w) => w.id !== id) }));
-    notify('Wish removed');
+    notify('Wish removed', 'default', wish ? () => setData((prev) => (prev.wishlist.some((w) => w.id === wish.id) ? prev : { ...prev, wishlist: [wish, ...prev.wishlist] })) : undefined);
   }, [notify]);
 
   const allocateToWish = useCallback<StoreValue['allocateToWish']>((id, delta) => {
@@ -1171,39 +1748,59 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const importData = useCallback<StoreValue['importData']>((raw) => {
     try {
-      const outer = raw as Partial<AppData> & { kind?: string; data?: Partial<AppData> };
-      const obj: Partial<AppData> = outer && outer.kind === 'backup' && outer.data ? outer.data : outer;
-      if (!obj || !Array.isArray(obj.tasks) || !Array.isArray(obj.lists) || obj.lists.length === 0) return false;
-      const next: AppData = {
-        ...createSeedData(),
-        ...obj,
-        profile: obj.profile,
-        version: APP_VERSION,
-        settings: mergeSettings(obj.settings),
-        habits: obj.habits ?? [],
-        countdowns: obj.countdowns ?? [],
-        filters: obj.filters ?? [],
-        boards: obj.boards ?? [],
-        classes: obj.classes ?? [],
-        classRecords: obj.classRecords ?? [],
-        transactions: obj.transactions ?? [],
-        wishlist: obj.wishlist ?? [],
-        loans: obj.loans ?? [],
-        diaries: obj.diaries ?? [],
-        diaryFonts: obj.diaryFonts ?? [],
-        diaryFiles: obj.diaryFiles ?? [],
-        focusSessions: obj.focusSessions ?? [],
-        calendarFeeds: obj.calendarFeeds ?? [],
-        collaborators: obj.collaborators ?? [],
-        currentUserId: obj.currentUserId ?? 'u-alex',
-      };
-      setData(syncMeCollaborator(next, next.profile));
+      const checked = readBackup(raw, APP_VERSION);
+      if (checked.status === 'too-new') {
+        notify(`This backup comes from a newer version of Tempo (version ${checked.version}). Update Tempo, then import it again.`, 'warning');
+        return false;
+      }
+      if (checked.status !== 'ok') return false;
+      const prepared = prepareImportedData(checked.data);
+      dataRef.current = prepared;
+      void hydrateMedia(prepared).then((hydrated) => {
+        dataRef.current = hydrated;
+        setData(hydrated);
+      });
       notify('Backup imported', 'success');
       return true;
     } catch {
       return false;
     }
   }, [notify]);
+
+  const syncCloudNow = useCallback<StoreValue['syncCloudNow']>(async (options) => {
+    const snapshot = dataRef.current;
+    const snapshotHash = dataHash(snapshot);
+    const result = await syncWithWebDav(snapshot);
+    if (result.status === 'pulled' && result.data) {
+      const imported = await hydrateMedia(prepareImportedData(result.data));
+      // Use the exact pulled workspace as the new sync baseline, so its save is
+      // not treated as a new local edit.
+      markPulledData(imported);
+      pulledSaveRef.current = dataHash(imported);
+      if (syncTimer.current) {
+        window.clearTimeout(syncTimer.current);
+        syncTimer.current = null;
+      }
+      dataRef.current = imported;
+      setData(imported);
+      notify(result.message, 'success');
+    } else {
+      // If local data changed while the request ran, keep it dirty for the next sync.
+      if (dataHash(dataRef.current) !== snapshotHash) {
+        noteLocalChange(dataRef.current);
+        if (syncTimer.current) window.clearTimeout(syncTimer.current);
+        syncTimer.current = window.setTimeout(() => {
+          syncTimer.current = null;
+          void syncCloudRef.current({ silent: true });
+        }, 1500);
+      }
+      if (!options?.silent && result.status !== 'off') {
+        notify(result.message, result.status === 'error' ? 'warning' : 'success');
+      }
+    }
+    return result;
+  }, [notify]);
+  syncCloudRef.current = syncCloudNow;
 
   const resetData = useCallback(() => {
     setData(createSeedData());
@@ -1219,7 +1816,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const current = dataRef.current;
     setData({
       version: APP_VERSION,
-      lists: [{ id: 'inbox', name: 'Inbox', color: '#64748b', icon: 'Inbox', background: 'mist', members: [current.currentUserId] }],
+      lists: [
+        { id: 'inbox', name: 'Inbox', color: '#64748b', icon: 'Inbox', background: 'mist', members: [current.currentUserId] },
+        { ...CHORES_LIST, members: [current.currentUserId] },
+      ],
       tasks: [],
       habits: [],
       countdowns: [],
@@ -1238,6 +1838,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       collaborators: current.collaborators,
       currentUserId: current.currentUserId,
       settings: { ...current.settings, timeline: { ...current.settings.timeline } },
+      trash: [],
     });
     try {
       localStorage.removeItem(FIRED_KEY);
@@ -1253,7 +1854,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       addTask,
       updateTask,
       toggleTask,
+      toggleTaskOccurrence,
       skipRepeatOccurrence,
+      updateTaskScoped,
+      deleteTaskScoped,
       markTaskWontDo,
       clearCompletedTasks,
       clearWontDoTasks,
@@ -1282,6 +1886,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       deleteCalendarFeed,
       syncCalendarFeed,
       syncAllCalendarFeeds,
+      syncStaleCalendarFeeds,
       addBoard,
       updateBoard,
       deleteBoard,
@@ -1305,6 +1910,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       updateDiary,
       deleteDiary,
       deleteDiaries,
+      restoreTrash,
+      deleteTrash,
+      emptyTrash,
       addDiaryFont,
       deleteDiaryFont,
       addDiaryFile,
@@ -1322,16 +1930,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       updateBudgets,
       updateProfile,
       importData,
+      syncCloudNow,
       resetData,
       clearData,
       notify,
     }),
-    [data, addTask, updateTask, toggleTask, skipRepeatOccurrence, markTaskWontDo, clearCompletedTasks, clearWontDoTasks, deleteTask, deleteTasks, completeTasks, markTasksWontDo, duplicateTask, addList, updateList, deleteList, addFilter, updateFilter, deleteFilter, addHabit, updateHabit, deleteHabit, toggleHabit, setHabitValue, addHabitProgress, addCountdown, updateCountdown, deleteCountdown, addCalendarFeed, updateCalendarFeed, deleteCalendarFeed, syncCalendarFeed, syncAllCalendarFeeds, addBoard, updateBoard, deleteBoard, addBoardColumn, updateBoardColumn, deleteBoardColumn, addClass, updateClass, deleteClass, addCourseMark, updateCourseMark, deleteCourseMark, markClass, clearClassMark, addExtraClass, rescheduleClass, addLoan, updateLoan, deleteLoan, addDiary, updateDiary, deleteDiary, deleteDiaries, addDiaryFont, deleteDiaryFont, addDiaryFile, deleteDiaryFile, addTransaction, deleteTransaction, addWish, updateWish, deleteWish, allocateToWish, addFocusSession, deleteFocusSession, addCollaborator, updateSettings, updateBudgets, updateProfile, importData, resetData, clearData, notify],
+    [data, addTask, updateTask, toggleTask, toggleTaskOccurrence, skipRepeatOccurrence, updateTaskScoped, deleteTaskScoped, markTaskWontDo, clearCompletedTasks, clearWontDoTasks, deleteTask, deleteTasks, completeTasks, markTasksWontDo, duplicateTask, addList, updateList, deleteList, addFilter, updateFilter, deleteFilter, addHabit, updateHabit, deleteHabit, toggleHabit, setHabitValue, addHabitProgress, addCountdown, updateCountdown, deleteCountdown, addCalendarFeed, updateCalendarFeed, deleteCalendarFeed, syncCalendarFeed, syncAllCalendarFeeds, syncStaleCalendarFeeds, addBoard, updateBoard, deleteBoard, addBoardColumn, updateBoardColumn, deleteBoardColumn, addClass, updateClass, deleteClass, addCourseMark, updateCourseMark, deleteCourseMark, markClass, clearClassMark, addExtraClass, rescheduleClass, addLoan, updateLoan, deleteLoan, addDiary, updateDiary, deleteDiary, deleteDiaries, restoreTrash, deleteTrash, emptyTrash, addDiaryFont, deleteDiaryFont, addDiaryFile, deleteDiaryFile, addTransaction, deleteTransaction, addWish, updateWish, deleteWish, allocateToWish, addFocusSession, deleteFocusSession, addCollaborator, updateSettings, updateBudgets, updateProfile, importData, syncCloudNow, resetData, clearData, notify],
   );
 
   return (
     <StoreContext.Provider value={value}>
-      {children}
+      {ready ? children : null}
       {toast && (
         <div className={`toast toast-${toast.tone} ${toast.undo ? 'has-undo' : ''}`} role="status" aria-live="polite">
           {toast.tone === 'success' ? <CheckCircle2 size={18} /> : toast.tone === 'warning' ? <TriangleAlert size={18} /> : <Info size={18} />}

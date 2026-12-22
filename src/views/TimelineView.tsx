@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CalendarRange, Check, ChevronLeft, ChevronRight, GripVertical, Plus } from 'lucide-react';
+import { CalendarRange, Check, ChevronLeft, ChevronRight, GripVertical } from 'lucide-react';
 import type { Task } from '../types';
 import { addDaysKey, dateKey, daysBetween, parseKey, prettyDay } from '../lib/date';
+import { repeatDaysSummary, repeatOccurrencesBetween } from '../lib/tasks';
 import { useStore } from '../lib/store';
 import { useUi } from '../lib/ui';
 import { EmptyState } from '../components/EmptyState';
@@ -22,10 +23,26 @@ interface DragState {
   origSpan: number;
 }
 
+interface TimelineBar {
+  key: string;
+  date?: string;
+  index: number;
+  start: string;
+  end: string;
+  primary: boolean;
+  projected: boolean;
+}
+
+interface TimelineRow {
+  task: Task;
+  bars: TimelineBar[];
+  sortStart: string;
+}
+
 const stripMarkdown = (text: string): string => text.replace(/[#>*`_$]/g, ' ').replace(/\s+/g, ' ').trim();
 
 export function TimelineView({ tasks }: { tasks: Task[] }) {
-  const { data, updateTask, toggleTask, notify } = useStore();
+  const { data, updateTask, toggleTask, toggleTaskOccurrence, notify } = useStore();
   const { openTask, openModal } = useUi();
   const today = dateKey();
   const [startKey, setStartKey] = useState(addDaysKey(today, -1));
@@ -37,22 +54,45 @@ export function TimelineView({ tasks }: { tasks: Task[] }) {
   const longPressOrigin = useRef<{ x: number; y: number } | null>(null);
   const longPressCleanup = useRef<(() => void) | null>(null);
 
-  const allCompleted = tasks.length > 0 && tasks.every((t) => t.completed);
-  const scheduled = useMemo(() => {
-    return tasks
-      .filter((t) => (allCompleted ? t.completed : !t.completed) && (t.dueDate || t.startDate))
-      .map((t) => {
-        const start = t.startDate ?? t.dueDate ?? t.startDate!;
-        let end = t.endDate ?? t.dueDate ?? start;
-        if (end < start) end = start;
-        return { task: t, start, end };
-      })
-      .sort((a, b) => a.start.localeCompare(b.start) || a.task.order - b.task.order);
-  }, [tasks, allCompleted]);
-
   const days = Array.from({ length: DAYS }, (_, i) => addDaysKey(startKey, i));
   const rangeEnd = addDaysKey(startKey, DAYS - 1);
   const todayIndex = days.indexOf(today);
+
+  const allCompleted = tasks.length > 0 && tasks.every((t) => t.completed);
+  const scheduled = useMemo<TimelineRow[]>(() => {
+    const rows: TimelineRow[] = [];
+    tasks
+      .filter((t) => !t.wontDo && (allCompleted ? t.completed : !t.completed) && (t.dueDate || t.startDate))
+      .forEach((t) => {
+        const anchor = t.dueDate;
+        if (t.repeat !== 'none' && anchor && !t.completed && !t.wontDo) {
+          // Repeating tasks show a bar on every repeat date inside the visible range.
+          const occurrences = repeatOccurrencesBetween(t, startKey, rangeEnd);
+          const back = t.startDate && t.startDate < anchor ? daysBetween(t.startDate, anchor) : 0;
+          const forward = t.endDate && t.endDate > anchor ? daysBetween(anchor, t.endDate) : 0;
+          const bars: TimelineBar[] = occurrences.map((occ) => ({
+            key: `${t.id}-${occ.date}-${occ.index}`,
+            date: occ.date,
+            index: occ.index,
+            start: addDaysKey(occ.date, -back),
+            end: addDaysKey(occ.date, forward),
+            primary: occ.date === anchor,
+            projected: occ.date !== anchor,
+          }));
+          rows.push({ task: t, bars, sortStart: occurrences[0]?.date ?? anchor });
+          return;
+        }
+        const start = t.startDate ?? t.dueDate ?? t.startDate!;
+        let end = t.endDate ?? t.dueDate ?? start;
+        if (end < start) end = start;
+        rows.push({
+          task: t,
+          bars: [{ key: t.id, date: t.dueDate, index: t.repeatIndex ?? 1, start, end, primary: true, projected: false }],
+          sortStart: start,
+        });
+      });
+    return rows.sort((a, b) => a.sortStart.localeCompare(b.sortStart) || a.task.order - b.task.order);
+  }, [tasks, allCompleted, startKey, rangeEnd]);
 
   const startDrag = (e: React.PointerEvent, task: Task, start: string, end: string, mode: 'move' | 'resize') => {
     e.preventDefault();
@@ -157,12 +197,12 @@ export function TimelineView({ tasks }: { tasks: Task[] }) {
     }, 520);
   };
 
-  const shownRange = (start: string, end: string, state: DragState | null, taskId: string) => {
-    if (state && state.taskId === taskId) {
-      if (state.mode === 'move') return [addDaysKey(start, state.delta), addDaysKey(end, state.delta)] as const;
-      return [start, addDaysKey(start, Math.max(0, state.origSpan + state.delta))] as const;
+  const shownRange = (bar: TimelineBar, state: DragState | null, taskId: string): readonly [string, string] => {
+    if (state && state.taskId === taskId && bar.primary) {
+      if (state.mode === 'move') return [addDaysKey(bar.start, state.delta), addDaysKey(bar.end, state.delta)] as const;
+      return [bar.start, addDaysKey(bar.start, Math.max(0, state.origSpan + state.delta))] as const;
     }
-    return [start, end] as const;
+    return [bar.start, bar.end] as const;
   };
 
   useEffect(() => {
@@ -217,13 +257,19 @@ export function TimelineView({ tasks }: { tasks: Task[] }) {
                 <div className="timeline-today-overlay" style={{ left: LABEL_W + todayIndex * DAY_W, width: DAY_W }} aria-hidden="true" />
               )}
 
-              {scheduled.map(({ task, start, end }) => {
+              {scheduled.map(({ task, bars }) => {
                 const list = data.lists.find((l) => l.id === task.listId);
-                const [shownStart, shownEnd] = shownRange(start, end, drag, task.id);
-                const from = Math.max(-1, daysBetween(startKey, shownStart));
-                const to = daysBetween(startKey, shownEnd);
-                const visible = to >= 0 && from < DAYS;
-                if (!visible) {
+                const color = list?.color ?? '#4f6ef7';
+                const visibleBars = bars
+                  .map((bar) => {
+                    const [shownStart, shownEnd] = shownRange(bar, drag, task.id);
+                    const from = Math.max(-1, daysBetween(startKey, shownStart));
+                    const to = daysBetween(startKey, shownEnd);
+                    return { bar, shownStart, shownEnd, from, to, visible: to >= 0 && from < DAYS };
+                  })
+                  .filter((item) => item.visible);
+
+                if (visibleBars.length === 0) {
                   return (
                     <div key={task.id} className="timeline-row">
                       <button className="timeline-label-cell timeline-task-label" onClick={() => openTask(task.id)}>
@@ -247,15 +293,7 @@ export function TimelineView({ tasks }: { tasks: Task[] }) {
                     </div>
                   );
                 }
-                const leftDays = Math.max(0, from);
-                const rightDays = Math.min(DAYS - 1, to);
-                const span = rightDays - leftDays + 1;
-                const width = Math.max(DAY_W - 8, span * DAY_W - 8);
-                const color = list?.color ?? '#4f6ef7';
-                const isDragging = drag?.taskId === task.id;
-                const notes = stripMarkdown(task.notes);
-                const shortBar = span <= 1;
-                const showDesc = span >= 3 && notes !== '';
+
                 return (
                   <div key={task.id} className="timeline-row">
                     <button className="timeline-label-cell timeline-task-label" onClick={() => openTask(task.id)} title={task.title}>
@@ -279,41 +317,64 @@ export function TimelineView({ tasks }: { tasks: Task[] }) {
                       {days.map((key) => (
                         <span key={key} className={`timeline-cell ${key === today ? 'is-today' : ''}`} style={{ width: DAY_W }} />
                       ))}
-                      <div
-                        className={`timeline-bar ${isDragging ? 'is-dragging' : ''} ${!visible ? 'is-out' : ''}`}
-                        style={{
-                          left: leftDays * DAY_W + 4,
-                          width,
-                          background: `${color}24`,
-                          borderLeftColor: color,
-                          boxShadow: isDragging ? `0 8px 22px ${color}33` : undefined,
-                        }}
-                        onPointerDown={(e) => startDrag(e, task, start, end, 'move')}
-                        onClick={() => {
-                          if (!justDragged.current) openTask(task.id);
-                        }}
-                        title={`${task.title} · ${prettyDay(shownStart)} – ${prettyDay(shownEnd)}`}
-                      >
-                        {shortBar && <span className="timeline-bar-hovername">{task.title}</span>}
-                        <span className="tl-grip"><GripVertical size={12} /></span>
-                        <button
-                          type="button"
-                          className={`timeline-bar-check ${task.completed ? 'is-checked' : ''}`}
-                          onPointerDown={(e) => e.stopPropagation()}
-                          onClick={(e) => { e.stopPropagation(); toggleTask(task.id); }}
-                          aria-label={task.completed ? `Mark “${task.title}” as active` : `Complete “${task.title}”`}
-                          aria-pressed={task.completed}
-                        >
-                          {task.completed && <Check size={10} strokeWidth={3} />}
-                        </button>
-                        <span className="timeline-bar-text">{task.title}</span>
-                        {showDesc && <span className="timeline-bar-desc">{notes}</span>}
-                        <span
-                          className="timeline-resize"
-                          onPointerDown={(e) => startDrag(e, task, start, end, 'resize')}
-                          title="Drag to change the end date"
-                        />
-                      </div>
+                      {visibleBars.map(({ bar, shownStart, shownEnd, from, to }) => {
+                        const leftDays = Math.max(0, from);
+                        const rightDays = Math.min(DAYS - 1, to);
+                        const span = rightDays - leftDays + 1;
+                        const width = Math.max(DAY_W - 8, span * DAY_W - 8);
+                        const isDragging = drag?.taskId === task.id && bar.primary;
+                        const notes = stripMarkdown(task.notes);
+                        const shortBar = span <= 1;
+                        const showDesc = span >= 3 && notes !== '';
+                        const repeatLabel = task.repeat !== 'none' ? repeatDaysSummary(task.repeat, task.repeatEvery, task.repeatDays) : '';
+                        const checkBar = () => {
+                          if (bar.projected && bar.date) toggleTaskOccurrence(task.id, bar.date, bar.index);
+                          else toggleTask(task.id);
+                        };
+                        return (
+                          <div
+                            key={bar.key}
+                            className={`timeline-bar ${isDragging ? 'is-dragging' : ''} ${bar.projected ? 'is-projected' : ''}`}
+                            style={{
+                              left: leftDays * DAY_W + 4,
+                              width,
+                              background: `${color}24`,
+                              border: `1.5px solid ${color}`,
+                              borderLeft: `3px solid ${color}`,
+                              boxShadow: isDragging ? `0 8px 22px ${color}33` : undefined,
+                              cursor: bar.primary ? undefined : 'pointer',
+                              ['--bar-color' as string]: color,
+                            } as React.CSSProperties}
+                            onPointerDown={bar.primary ? (e) => startDrag(e, task, bar.start, bar.end, 'move') : undefined}
+                            onClick={() => {
+                              if (!justDragged.current) openTask(task.id, bar.date ?? null);
+                            }}
+                            title={`${task.title} · ${prettyDay(shownStart)}${shownStart !== shownEnd ? ` – ${prettyDay(shownEnd)}` : ''}${repeatLabel ? ` · ${repeatLabel}` : ''}`}
+                          >
+                            {shortBar && <span className="timeline-bar-hovername">{task.title}</span>}
+                            <span className="tl-grip"><GripVertical size={12} /></span>
+                            <button
+                              type="button"
+                              className={`timeline-bar-check ${task.completed ? 'is-checked' : ''}`}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => { e.stopPropagation(); checkBar(); }}
+                              aria-label={task.completed ? `Mark “${task.title}” as active` : `Complete “${task.title}”${bar.date ? ` on ${prettyDay(bar.date)}` : ''}`}
+                              aria-pressed={task.completed}
+                            >
+                              {task.completed && <Check size={10} strokeWidth={3} />}
+                            </button>
+                            <span className="timeline-bar-text">{task.title}</span>
+                            {showDesc && <span className="timeline-bar-desc">{notes}</span>}
+                            {bar.primary && (
+                              <span
+                                className="timeline-resize"
+                                onPointerDown={(e) => startDrag(e, task, bar.start, bar.end, 'resize')}
+                                title="Drag to change the end date"
+                              />
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 );

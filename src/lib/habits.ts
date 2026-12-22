@@ -155,6 +155,8 @@ export function goalHistory(habit: Habit, today: string, count: number): GoalHis
         if (isGoalLogged(habit, key)) done += 1;
       }
     }
+    // A goal only records from the week, month or year it was created.
+    if (to < startKey) continue;
     points.push({ from, to, label, done, target, pct: target > 0 ? Math.min(100, Math.round((done / target) * 100)) : 0, current: i === 0 });
   }
   return points;

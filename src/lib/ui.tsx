@@ -6,7 +6,7 @@ export interface UiContextValue {
   navigate: (nav: NavTarget) => void;
   goBack: () => boolean;
   selectedTaskId: string | null;
-  openTask: (id: string | null) => void;
+  openTask: (id: string | null, occurrenceDate?: string | null) => void;
   viewMode: ViewMode;
   setViewMode: (mode: ViewMode) => void;
   modal: ModalState | null;

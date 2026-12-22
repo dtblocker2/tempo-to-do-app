@@ -28,10 +28,12 @@ import {
 } from 'lucide-react';
 import type { SettingsTab, TimelineLayers } from '../types';
 import {
+  getBatteryExempt,
   getExactAlarmStatus,
   getNotificationPermission,
   initAndroidNotifications,
   isNative,
+  openBatterySettings,
   openExactAlarmSettings,
   requestAndroidResync,
   requestNotificationPermission,
@@ -42,14 +44,18 @@ import {
 import { hasPin, lockNow, markUnlocked, removePin, setPin, verifyPin } from '../lib/lock';
 import { sendBrowserNotification } from '../lib/reminders';
 import { timeAgo } from '../lib/date';
+import { feedHealth } from '../lib/calendarSync';
 import { playSound, SOUND_OPTIONS } from '../lib/sounds';
-import { buildBackup, deleteBackup, formatBackupSize, listBackups, parseBackup, saveLocalBackup, type LocalBackup } from '../lib/backup';
+import { buildBackup, deleteBackup, exportAgeDays, exportOverdue, formatBackupSize, lastExportedAt, listBackups, markExported, readBackup, saveLocalBackup, type LocalBackup } from '../lib/backup';
+import { pruneTrash } from '../lib/trash';
+import { disableSync, getSyncConfig, saveSyncConfig, syncStatus, validateSyncUrl } from '../lib/sync';
 import { useStore } from '../lib/store';
 import { ACCENTS, downloadFile, getAccent } from '../lib/theme';
-import { getWidgetDye, MINECRAFT_DYES, WIDGET_THEMES } from '../lib/widgets';
 import { buildIcs, REPEAT_LABEL } from '../lib/tasks';
 import { useUi } from '../lib/ui';
 import { Modal } from './Modal';
+import { StorageMeter } from './StorageMeter';
+import { WidgetSettings } from './WidgetSettings';
 
 const TABS: { id: SettingsTab; label: string; icon: typeof Palette }[] = [
   { id: 'appearance', label: 'Appearance', icon: Palette },
@@ -63,7 +69,7 @@ const TABS: { id: SettingsTab; label: string; icon: typeof Palette }[] = [
 
 const SETTINGS_KEYWORDS: Record<SettingsTab, string> = {
   appearance: 'theme dark light accent colour color density compact week time zone',
-  widgets: 'home screen widget theme dye colours',
+  widgets: 'home screen widget theme dye colours tone dark light opacity transparent roundness radius text size density compact roomy accent bar details quick actions',
   timeline: 'active hours start end collapse timeline layers calendar task details seconds',
   notifications: 'reminder sound timer end seconds daily planning notifications',
   integrations: 'calendar feeds ics import sync',
@@ -106,6 +112,10 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
     deleteCalendarFeed,
     syncCalendarFeed,
     syncAllCalendarFeeds,
+    restoreTrash,
+    deleteTrash,
+    emptyTrash,
+    syncCloudNow,
   } = useStore();
   const { closeModal, openModal } = useUi();
   const settings = data.settings;
@@ -116,6 +126,7 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
     native ? 'default' : typeof Notification !== 'undefined' ? Notification.permission : 'unsupported',
   );
   const [exactAlarm, setExactAlarm] = useState<{ supported: boolean; granted: boolean }>({ supported: false, granted: false });
+  const [batteryExempt, setBatteryExempt] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const importRef = useRef<HTMLInputElement>(null);
@@ -130,11 +141,28 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
   const [feedList, setFeedList] = useState('');
   const [feedBusy, setFeedBusy] = useState<string | null>(null);
   const [backups, setBackups] = useState<LocalBackup[]>(() => listBackups());
+  const [exportedAt, setExportedAt] = useState(() => lastExportedAt());
+  const trashItems = pruneTrash(data.trash);
+  const [syncUrl, setSyncUrl] = useState(() => getSyncConfig()?.url ?? '');
+  const [syncUser, setSyncUser] = useState(() => getSyncConfig()?.username ?? '');
+  const [syncPass, setSyncPass] = useState(() => getSyncConfig()?.password ?? '');
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncInfo, setSyncInfo] = useState(() => syncStatus());
+  const syncOn = !!getSyncConfig()?.enabled && !!getSyncConfig()?.url;
 
   useEffect(() => {
     if (tab === 'data') setBackups(listBackups());
   }, [tab, data]);
   const selectedFeedList = data.lists.some((l) => l.id === feedList) ? feedList : data.lists[0]?.id ?? 'inbox';
+  const feedStatus = (feed: (typeof data.calendarFeeds)[number]) => {
+    const health = feedHealth(feed);
+    if (health === 'error') return { text: `Sync failed: ${feed.lastError ?? 'Unknown error'}`, cls: 'is-error' };
+    if (!feed.lastSyncedAt) return { text: 'Not synced yet', cls: 'is-stale' };
+    const count = feed.eventCount ?? 0;
+    const events = `${count} ${count === 1 ? 'event' : 'events'} ahead`;
+    if (health === 'stale') return { text: `Old copy · last synced ${timeAgo(feed.lastSyncedAt)} · ${events}`, cls: 'is-stale' };
+    return { text: `Synced ${timeAgo(feed.lastSyncedAt)} · ${events}`, cls: '' };
+  };
 
   const timezones = useMemo(() => {
     let zones: string[] = [];
@@ -151,12 +179,20 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
 
   useEffect(() => {
     let alive = true;
+    let wasExactGranted: boolean | null = null;
     const refresh = async () => {
       const value = await getNotificationPermission();
       if (alive) setPermission(value);
       if (native) {
         const exact = await getExactAlarmStatus();
-        if (alive) setExactAlarm(exact);
+        const exempt = await getBatteryExempt();
+        if (alive) {
+          setExactAlarm(exact);
+          setBatteryExempt(exempt);
+        }
+        // The user just came back from the alarm settings. Rebuild the alarms so they become exact.
+        if (exact.granted && wasExactGranted === false) requestAndroidResync();
+        wasExactGranted = exact.granted;
       }
     };
     void refresh();
@@ -226,9 +262,20 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
   const allowExactAlarms = async () => {
     await openExactAlarmSettings();
     window.setTimeout(() => {
-      void getExactAlarmStatus().then(setExactAlarm);
+      void getExactAlarmStatus().then((status) => {
+        setExactAlarm(status);
+        if (status.granted) requestAndroidResync();
+      });
     }, 800);
     notify('Turn on “Alarms & reminders” for Tempo, then come back.');
+  };
+
+  const allowBackground = async () => {
+    await openBatterySettings();
+    window.setTimeout(() => {
+      void getBatteryExempt().then(setBatteryExempt);
+    }, 800);
+    notify('Turn off battery limits for Tempo, then come back.');
   };
 
   const addFeed = async () => {
@@ -263,15 +310,39 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
   const exportBackup = () => {
     saveLocalBackup(data);
     refreshBackups();
+    markExported();
+    setExportedAt(lastExportedAt());
     downloadFile(`tempo-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(buildBackup(data), null, 2));
     notify(native ? 'Backup ready — save it to a cloud drive or share it.' : 'Backup downloaded', 'success');
   };
 
   const createLocalBackup = () => {
-    const saved = saveLocalBackup(data);
+    const saved = saveLocalBackup(data, new Date(), 'manual');
     refreshBackups();
     if (saved) notify('Backup saved on this device', 'success');
     else notify('Could not save a backup. Device storage may be full.', 'warning');
+  };
+
+  const saveAndSync = async () => {
+    if (syncBusy) return;
+    const problem = validateSyncUrl(syncUrl);
+    if (problem) {
+      notify(problem, 'warning');
+      return;
+    }
+    saveSyncConfig({ url: syncUrl, username: syncUser, password: syncPass, enabled: true });
+    setSyncUrl(getSyncConfig()?.url ?? syncUrl);
+    setSyncBusy(true);
+    const result = await syncCloudNow();
+    setSyncInfo(syncStatus());
+    setSyncBusy(false);
+    if (result.status === 'off') notify(result.message, 'warning');
+  };
+
+  const stopSync = () => {
+    disableSync();
+    setSyncInfo(syncStatus());
+    notify('Cloud sync is off. Your data stays on this phone.', 'success');
   };
 
   const restoreLocal = (backup: LocalBackup) => {
@@ -289,15 +360,19 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
     reader.onload = () => {
       try {
         const parsed = JSON.parse(String(reader.result));
-        const restored = parseBackup(parsed);
-        if (!restored) {
+        const checked = readBackup(parsed);
+        if (checked.status === 'too-new') {
+          notify(`This backup comes from a newer version of Tempo (version ${checked.version}). Update Tempo, then import it again.`, 'warning');
+          return;
+        }
+        if (checked.status !== 'ok') {
           notify('That file does not look like a Tempo backup.', 'warning');
           return;
         }
         saveLocalBackup(data);
-        const ok = importData(restored);
+        const ok = importData(checked.data);
         refreshBackups();
-        if (!ok) notify('That file does not look like a Tempo backup.', 'warning');
+        if (!ok) notify('Could not import that backup.', 'warning');
       } catch {
         notify('Could not read that backup file. Is it valid JSON?', 'warning');
       }
@@ -487,42 +562,7 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
           )}
 
           {tab === 'widgets' && (
-            <div className="settings-section">
-              <div className="settings-section-head">
-                <h3>Widget theme</h3>
-              </div>
-              <div className="widget-theme-row">
-                {WIDGET_THEMES.map((themeOption) => {
-                  const active = settings.widgetTheme === themeOption.id;
-                  return (
-                    <button key={themeOption.id} className={`widget-theme-card widget-theme-${themeOption.id} ${active ? 'is-active' : ''}`} onClick={() => updateSettings({ widgetTheme: themeOption.id })}>
-                      <span className="widget-theme-preview" style={{ ['--dye' as string]: getWidgetDye(settings.widgetDye).accent }}>
-                        <i className="wtp-bar" />
-                        <i className="wtp-title" />
-                        <i className="wtp-big" />
-                        <i className="wtp-line" />
-                      </span>
-                      <span className="widget-theme-label">{themeOption.label}{active && <Check size={14} strokeWidth={3} />}</span>
-                    </button>
-                  );
-                })}
-              </div>
-              <div className="settings-subhead">
-                <h3>Minecraft dye</h3>
-              </div>
-              <div className="dye-grid">
-                {MINECRAFT_DYES.map((dye) => {
-                  const active = settings.widgetDye === dye.id;
-                  const light = dye.id === 'white' || dye.id === 'yellow' || dye.id === 'lime' || dye.id === 'pink';
-                  return (
-                    <button key={dye.id} className={`dye-pick ${active ? 'is-active' : ''}`} onClick={() => updateSettings({ widgetDye: dye.id })} title={dye.label}>
-                      <span style={{ background: dye.accent }}>{active && <Check size={14} strokeWidth={3} style={{ color: light ? '#111111' : '#ffffff' }} />}</span>
-                      <em>{dye.label.replace(' dye', '')}</em>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+            <WidgetSettings settings={settings} updateSettings={updateSettings} />
           )}
 
           {tab === 'timeline' && (
@@ -597,10 +637,23 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
                   <BellRing size={18} />
                   <div>
                     <strong>Exact alarms are off</strong>
-                    
+                    <span>Reminders can come late. Turn on “Alarms & reminders” so Tempo can ring at the right minute.</span>
                   </div>
                   <div className="callout-actions">
                     <button className="btn btn-primary btn-sm" onClick={() => void allowExactAlarms()}>Allow exact alarms</button>
+                  </div>
+                </div>
+              )}
+
+              {native && permission === 'granted' && !batteryExempt && (
+                <div className="settings-callout">
+                  <BellRing size={18} />
+                  <div>
+                    <strong>Battery saving can hold reminders</strong>
+                    <span>Your phone may wait to show a reminder until you pick it up. Let Tempo run without battery limits.</span>
+                  </div>
+                  <div className="callout-actions">
+                    <button className="btn btn-primary btn-sm" onClick={() => void allowBackground()}>Allow background use</button>
                   </div>
                 </div>
               )}
@@ -698,7 +751,9 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
                 <p className="settings-hint">No calendar links yet. Add one above to turn its events into tasks.</p>
               ) : (
                 <div className="calendar-feed-list">
-                  {data.calendarFeeds.map((feed) => (
+                  {data.calendarFeeds.map((feed) => {
+                    const status = feedStatus(feed);
+                    return (
                     <div key={feed.id} className="calendar-feed-card">
                       <span className="feed-dot" style={{ background: feed.color }} />
                       <div className="feed-main">
@@ -711,12 +766,8 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
                               {data.lists.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
                             </select>
                           </label>
-                          <span className={`feed-status ${feed.lastError ? 'is-error' : ''}`}>
-                            {feed.lastError
-                              ? feed.lastError
-                              : feed.lastSyncedAt
-                                ? `Synced ${timeAgo(feed.lastSyncedAt)} · ${feed.eventCount ?? 0} ${(feed.eventCount ?? 0) === 1 ? 'event' : 'events'} ahead`
-                                : 'Not synced yet'}
+                          <span className={`feed-status ${status.cls}`}>
+                            {status.text}
                           </span>
                         </div>
                       </div>
@@ -736,7 +787,8 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
                         </button>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
@@ -778,7 +830,7 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
                 <Lock size={18} />
                 <div>
                   <strong>{pinOn ? 'PIN lock is on' : 'PIN lock is off'}</strong>
-                  
+                  <span>This PIN only locks the Tempo screen. It does not encrypt your data. Tasks, diary entries, reminders and backup files stay as plain text on this device. Keep backup files in a safe place.</span>
                 </div>
                 {pinOn && (
                   <div className="callout-actions">
@@ -820,6 +872,24 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
                 <h3>Your workspace, in your hands</h3>
               </div>
 
+              {exportOverdue() && (
+                <div className="settings-callout">
+                  <DatabaseBackup size={18} />
+                  <div>
+                    <strong>Keep a copy outside this phone</strong>
+                    <span>
+                      {exportedAt > 0
+                        ? `Your last backup file was ${Math.max(1, exportAgeDays())} days ago.`
+                        : 'You have not exported a backup file yet.'}{' '}
+                      Save one to a cloud drive. A lost or broken phone will not lose your data then.
+                    </span>
+                  </div>
+                  <div className="callout-actions">
+                    <button className="btn btn-primary btn-sm" onClick={exportBackup}><Download size={14} /> Export now</button>
+                  </div>
+                </div>
+              )}
+
               <div className="data-stats">
                 <div><strong>{data.tasks.length}</strong><span>tasks</span></div>
                 <div><strong>{data.lists.length}</strong><span>lists</span></div>
@@ -827,6 +897,8 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
                 <div><strong>{data.focusSessions.length}</strong><span>focus sessions</span></div>
                 <div><strong>{data.diaries.length}</strong><span>diary entries</span></div>
               </div>
+
+              <StorageMeter />
 
               <div className="data-actions">
                 <button className="data-action" onClick={exportBackup}>
@@ -848,7 +920,7 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
                   <button className="btn btn-soft btn-sm" onClick={createLocalBackup}><DatabaseBackup size={14} /> Back up now</button>
                 </div>
                 <p className="settings-note">
-                  Tempo keeps up to three copies on this phone and makes a new one about twice a day. For a copy outside the phone, use Export all data and save the file to Google Drive or another cloud drive.
+                  Tempo keeps up to three copies on this phone and makes a new one about twice a day. Local copies keep links to diary files, which stay in device storage. On Android it also writes one backup file to the Downloads/Tempo folder every day; that file includes your diary files. For a copy outside the phone, use Export all data and save the file to Google Drive or another cloud drive. Backup files are not encrypted. Anyone who opens one can read your data.
                 </p>
                 {backups.length === 0 ? (
                   <p className="settings-note">No automatic backup yet. One will be saved after your next change.</p>
@@ -858,11 +930,84 @@ export function SettingsModal({ initialTab }: { initialTab?: SettingsTab }) {
                       <li key={backup.id} className="backup-row">
                         <span className="backup-icon"><DatabaseBackup size={16} /></span>
                         <div className="backup-info">
-                          <strong>{timeAgo(new Date(backup.at).toISOString())}</strong>
+                          <strong>
+                            {backup.reason === 'conflict' ? 'Conflict copy · ' : backup.reason === 'manual' ? 'Manual backup · ' : ''}
+                            {timeAgo(new Date(backup.at).toISOString())}
+                          </strong>
                           <span>{backup.tasks} tasks · {backup.diaries} diary entries · {formatBackupSize(backup.size)}</span>
                         </div>
                         <button className="btn btn-ghost btn-sm" onClick={() => restoreLocal(backup)}><RotateCcw size={13} /> Restore</button>
                         <button className="icon-btn danger-hover" onClick={() => { deleteBackup(backup.id); refreshBackups(); }} aria-label="Delete backup" title="Delete backup"><Trash2 size={14} /></button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              <div className="backup-block">
+                <div className="settings-subhead backup-head">
+                  <h3>Cloud sync (WebDAV)</h3>
+                </div>
+                <p className="settings-note">
+                  Keep the same data on more than one phone. Tempo saves one file, tempo-sync.json, in a WebDAV folder you own (Nextcloud, ownCloud, Koofr and similar). The folder must already exist. Your password stays on this phone. The newest cloud copy wins. If this phone also has edits that were not sent, Tempo loads the cloud copy and keeps the phone's version as a marked conflict copy in Automatic backups above.
+                </p>
+                <div className="form-row-2">
+                  <label className="form-field">
+                    <span>Folder link</span>
+                    <input className="field" value={syncUrl} onChange={(e) => setSyncUrl(e.target.value)} placeholder="https://cloud.example.com/remote.php/dav/files/you/Tempo" autoComplete="off" />
+                  </label>
+                  <label className="form-field">
+                    <span>User name</span>
+                    <input className="field" value={syncUser} onChange={(e) => setSyncUser(e.target.value)} placeholder="Usually your email or account name" autoComplete="off" />
+                  </label>
+                  <label className="form-field">
+                    <span>Password or app password</span>
+                    <input className="field" type="password" value={syncPass} onChange={(e) => setSyncPass(e.target.value)} placeholder="App password from your cloud provider" autoComplete="off" />
+                  </label>
+                </div>
+                <div className="pin-actions">
+                  <button className="btn btn-primary btn-sm" onClick={() => void saveAndSync()} disabled={syncBusy}>
+                    {syncBusy ? 'Syncing…' : syncOn ? 'Sync now' : 'Save and sync'}
+                  </button>
+                  {syncOn && <button className="btn btn-ghost btn-sm" onClick={stopSync}>Turn off sync</button>}
+                </div>
+                <p className="settings-note">
+                  {syncInfo.lastError
+                    ? `Last sync error: ${syncInfo.lastError}`
+                    : syncInfo.lastSyncedAt > 0
+                      ? `Last synced ${timeAgo(new Date(syncInfo.lastSyncedAt).toISOString())}${syncInfo.remoteDevice ? ` · cloud copy from ${syncInfo.remoteDevice}` : ''}.`
+                      : 'Not synced yet.'}
+                </p>
+              </div>
+
+              <div className="backup-block">
+                <div className="settings-subhead backup-head">
+                  <h3>Trash</h3>
+                  {trashItems.length > 0 && (
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => {
+                        if (window.confirm('Delete everything in Trash? This cannot be undone.')) emptyTrash();
+                      }}
+                    ><Trash2 size={14} /> Empty trash</button>
+                  )}
+                </div>
+                <p className="settings-note">
+                  Deleted tasks and diary entries stay in Trash for 30 days. Restore them here, or delete them forever.
+                </p>
+                {trashItems.length === 0 ? (
+                  <p className="settings-note">Trash is empty.</p>
+                ) : (
+                  <ul className="backup-list">
+                    {trashItems.map((entry) => (
+                      <li key={entry.id} className="backup-row">
+                        <span className="backup-icon"><Trash2 size={16} /></span>
+                        <div className="backup-info">
+                          <strong>{entry.title}</strong>
+                          <span>{entry.kind === 'task' ? 'Task' : 'Diary entry'} · deleted {timeAgo(entry.deletedAt)}</span>
+                        </div>
+                        <button className="btn btn-ghost btn-sm" onClick={() => restoreTrash(entry.id)}><RotateCcw size={13} /> Restore</button>
+                        <button className="icon-btn danger-hover" onClick={() => deleteTrash(entry.id)} aria-label={`Delete “${entry.title}” forever`} title="Delete forever"><Trash2 size={14} /></button>
                       </li>
                     ))}
                   </ul>

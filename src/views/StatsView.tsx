@@ -6,6 +6,7 @@ import { addDaysKey, dateKey, monthMatrix, parseKey, prettyDay, weekStartKey } f
 import { goalHistory, goalProgress, goalTarget, habitPeriod, habitStartKey, habitStreak, isGoal, isHabitDone } from '../lib/habits';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { useStore } from '../lib/store';
+import { choreListIdSet, choreTaskIdSet, isChoreSession } from '../lib/chores';
 import { isOverdue, PRIORITY_COLOR, PRIORITY_LABEL } from '../lib/tasks';
 import { ListGlyph } from '../components/ListIcon';
 
@@ -22,7 +23,11 @@ const DAY_SHORT = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
 export function StatsView() {
   const { data } = useStore();
   const today = dateKey();
-  const tasks = data.tasks;
+  const choreListIds = useMemo(() => choreListIdSet(data.lists), [data.lists]);
+  const choreTaskIds = useMemo(() => choreTaskIdSet(data.lists, data.tasks), [data.lists, data.tasks]);
+  // Chores are optional. Leave them out of every statistic. They still show on the calendar timeline.
+  const tasks = useMemo(() => data.tasks.filter((t) => !choreTaskIds.has(t.id)), [data.tasks, choreTaskIds]);
+  const sessions = useMemo(() => data.focusSessions.filter((s) => !isChoreSession(s, choreTaskIds)), [data.focusSessions, choreTaskIds]);
 
   const dayKeys = useMemo(() => Array.from({ length: 7 }, (_, i) => addDaysKey(today, i - 6)), [today]);
   const lastWeekKeys = useMemo(() => Array.from({ length: 7 }, (_, i) => addDaysKey(today, i - 13)), [today]);
@@ -32,12 +37,12 @@ export function StatsView() {
     [dayKeys, tasks],
   );
   const focusByDay = useMemo(
-    () => dayKeys.map((key) => data.focusSessions.filter((s) => dateKey(new Date(s.endedAt)) === key).reduce((sum, s) => sum + s.minutes, 0)),
-    [dayKeys, data.focusSessions],
+    () => dayKeys.map((key) => sessions.filter((s) => dateKey(new Date(s.endedAt)) === key).reduce((sum, s) => sum + s.minutes, 0)),
+    [dayKeys, sessions],
   );
   const focusSessionsWeek = useMemo(
-    () => data.focusSessions.filter((s) => dayKeys.includes(dateKey(new Date(s.endedAt)))).length,
-    [data.focusSessions, dayKeys],
+    () => sessions.filter((s) => dayKeys.includes(dateKey(new Date(s.endedAt)))).length,
+    [sessions, dayKeys],
   );
 
   const weekCompleted = completedByDay.reduce((a, b) => a + b, 0);
@@ -60,7 +65,7 @@ export function StatsView() {
   const maxCompleted = Math.max(1, ...completedByDay);
   const maxFocus = Math.max(30, ...focusByDay);
 
-  const listStats = data.lists.map((list) => {
+  const listStats = data.lists.filter((list) => !list.chore).map((list) => {
     const all = tasks.filter((t) => t.listId === list.id);
     const done = all.filter((t) => t.completed).length;
     return { list, total: all.length, done, pct: all.length ? Math.round((done / all.length) * 100) : 0 };
@@ -89,7 +94,7 @@ export function StatsView() {
   const onTimeRate = ratedDone.length === 0 ? 0 : Math.round((onTime / ratedDone.length) * 100);
   const overdueCount = tasks.filter((t) => !t.completed && isOverdue(t, today)).length;
 
-  const focusDays = useMemo(() => new Set(data.focusSessions.map((s) => dateKey(new Date(s.endedAt)))), [data.focusSessions]);
+  const focusDays = useMemo(() => new Set(sessions.map((s) => dateKey(new Date(s.endedAt)))), [sessions]);
   let focusStreak = 0;
   {
     let cursor = focusDays.has(today) ? today : addDaysKey(today, -1);
@@ -98,8 +103,8 @@ export function StatsView() {
       cursor = addDaysKey(cursor, -1);
     }
   }
-  const focusSessionsAll = data.focusSessions.length;
-  const focusMinutesAll = data.focusSessions.reduce((sum, s) => sum + s.minutes, 0);
+  const focusSessionsAll = sessions.length;
+  const focusMinutesAll = sessions.reduce((sum, s) => sum + s.minutes, 0);
   const avgFocus = focusSessionsAll === 0 ? 0 : Math.round(focusMinutesAll / focusSessionsAll);
 
   const weekStartsOn = data.settings.weekStartsOn;
@@ -152,17 +157,36 @@ export function StatsView() {
   const wishTarget = data.wishlist.reduce((sum, w) => sum + w.target, 0);
   const monthName = new Intl.DateTimeFormat('en-US', { month: 'long' }).format(new Date());
 
+  // Chores: kept as a separate group and never added to the totals above.
+  const choreLists = data.lists.filter((l) => l.chore);
+  const choreTasks = data.tasks.filter((t) => choreTaskIds.has(t.id));
+  const choreWeekDone = choreTasks.filter((t) => t.completed && t.completedAt && dayKeys.includes(dateKey(new Date(t.completedAt)))).length;
+  const choreOpen = choreTasks.filter((t) => !t.completed && !t.wontDo).length;
+  const choreWeekFocus = data.focusSessions
+    .filter((s) => isChoreSession(s, choreTaskIds) && dayKeys.includes(dateKey(new Date(s.endedAt))))
+    .reduce((sum, s) => sum + s.minutes, 0);
+  const choreListStats = choreLists.map((list) => {
+    const all = choreTasks.filter((t) => t.listId === list.id);
+    const done = all.filter((t) => t.completed).length;
+    return { list, total: all.length, done, pct: all.length ? Math.round((done / all.length) * 100) : 0 };
+  });
+  const historyEntries = (data.taskHistory ?? []).filter((entry) => {
+    if (entry.listId && choreListIds.has(entry.listId)) return false;
+    const source = data.tasks.find((t) => t.id === entry.taskId);
+    return !(source && choreTaskIds.has(source.id));
+  });
+
   // Heatmap: activity score for the last 12 weeks (tasks done + focus minutes + habit check-ins).
   const heatDays = useMemo(() => Array.from({ length: 84 }, (_, i) => addDaysKey(today, i - 83)), [today]);
   const heatScores = useMemo(
     () =>
       heatDays.map((key) => {
         const done = tasks.filter((t) => t.completed && t.completedAt && dateKey(new Date(t.completedAt)) === key).length;
-        const focus = data.focusSessions.filter((s) => dateKey(new Date(s.endedAt)) === key).reduce((sum, s) => sum + s.minutes, 0);
+        const focus = sessions.filter((s) => dateKey(new Date(s.endedAt)) === key).reduce((sum, s) => sum + s.minutes, 0);
         const habits = dailyHabits.reduce((sum, h) => sum + (h.schedule.includes(parseKey(key).getDay()) && isHabitDone(h, key) ? 1 : 0), 0);
         return done * 2 + Math.round(focus / 20) + habits;
       }),
-    [heatDays, tasks, data.focusSessions, dailyHabits],
+    [heatDays, tasks, sessions, dailyHabits],
   );
   const maxHeat = Math.max(1, ...heatScores);
 
@@ -171,10 +195,10 @@ export function StatsView() {
     () =>
       Array.from({ length: 14 }, (_, i) => {
         const key = addDaysKey(today, i - 13);
-        const min = data.focusSessions.filter((s) => dateKey(new Date(s.endedAt)) === key).reduce((sum, s) => sum + s.minutes, 0);
+        const min = sessions.filter((s) => dateKey(new Date(s.endedAt)) === key).reduce((sum, s) => sum + s.minutes, 0);
         return { key, min };
       }),
-    [today, data.focusSessions],
+    [today, sessions],
   );
   const maxTrend = Math.max(30, ...focusTrend.map((p) => p.min));
   const trendPoints = focusTrend.map((p, i) => {
@@ -540,9 +564,9 @@ export function StatsView() {
         {goals.length > 0 && (
           <div className="stats-goal-grid">
             {([
-              { period: 'weekly' as const, title: 'Weekly goals', hint: 'Current week and the last 8 weeks', list: weeklyGoals },
-              { period: 'monthly' as const, title: 'Monthly goals', hint: 'Current month and the last 6 months', list: monthlyGoals },
-              { period: 'yearly' as const, title: 'Yearly goals', hint: 'Current year and the last 3 years', list: yearlyGoals },
+              { period: 'weekly' as const, title: 'Weekly goals', hint: 'Current week and up to 8 weeks since creation', list: weeklyGoals },
+              { period: 'monthly' as const, title: 'Monthly goals', hint: 'Current month and up to 6 months since creation', list: monthlyGoals },
+              { period: 'yearly' as const, title: 'Yearly goals', hint: 'Current year and up to 4 years since creation', list: yearlyGoals },
             ])
               .filter((block) => block.list.length > 0)
               .map((block) => {
@@ -726,17 +750,17 @@ export function StatsView() {
           </section>
         </div>
 
-        {(data.taskHistory ?? []).length > 0 && (
+        {historyEntries.length > 0 && (
           <section className="panel chart-card task-history-card">
             <div className="chart-head">
               <div>
                 <h3>Task history</h3>
                 <p>Completed, skipped, moved and won’t do actions</p>
               </div>
-              <span className="chart-total">{(data.taskHistory ?? []).length}<em> events</em></span>
+              <span className="chart-total">{historyEntries.length}<em> events</em></span>
             </div>
             <ul className="task-history-list">
-              {(data.taskHistory ?? []).slice(0, 12).map((entry) => (
+              {historyEntries.slice(0, 12).map((entry) => (
                 <li key={entry.id}>
                   <span className={`task-history-tag is-${entry.action}`}>
                     {entry.action === 'wontdo' ? 'Won’t do' : entry.action}
@@ -751,6 +775,38 @@ export function StatsView() {
                 </li>
               ))}
             </ul>
+          </section>
+        )}
+
+        {choreLists.length > 0 && (
+          <section className="panel chart-card chore-stats-card">
+            <div className="chart-head">
+              <div>
+                <h3>Chores</h3>
+                <p>Optional tasks · kept separate and not counted in any statistic on this page</p>
+              </div>
+              <span className="chart-total">{choreWeekDone}<em> done this week</em></span>
+            </div>
+            <div className="chore-stats-summary">
+              <div><strong>{choreOpen}</strong><span>open chores</span></div>
+              <div><strong>{choreWeekDone}</strong><span>done this week</span></div>
+              <div><strong>{formatMinutes(choreWeekFocus)}</strong><span>chore focus time this week</span></div>
+            </div>
+            <div className="list-progress-rows">
+              {choreListStats.map(({ list, total, done, pct }) => (
+                <div key={list.id} className="list-progress-row">
+                  <span className="list-progress-icon" style={{ background: `${list.color}1c`, color: list.color }}><ListGlyph name={list.icon} size={15} /></span>
+                  <div className="list-progress-main">
+                    <div className="list-progress-top">
+                      <strong>{list.name}</strong>
+                      <span>{total === 0 ? 'No chores yet' : `${done} of ${total} done · ${pct}%`}</span>
+                    </div>
+                    <div className="list-progress-bar"><i style={{ width: `${pct}%`, background: list.color }} /></div>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <p className="chore-stats-note">Chore completions and chore focus sessions are left out of the totals above. Timed chores and their recorded focus time still show on the calendar timeline.</p>
           </section>
         )}
 

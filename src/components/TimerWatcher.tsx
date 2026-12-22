@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef } from 'react';
 import { isNative, setDnd } from '../lib/android';
 import { playChime } from '../lib/chime';
 import { sendBrowserNotification } from '../lib/reminders';
+import { announceFocusFinished } from '../lib/focusFinish';
 import { useStore } from '../lib/store';
 import { MIN_WORK_MS, claimCompletion, finishBreak, finishDiscardedFocus, finishFocusSession, getTimer, useTimer } from '../lib/timer';
 
@@ -61,14 +62,16 @@ export function TimerWatcher() {
           if (!isNative()) sendBrowserNotification('Session too short', 'Work under 5 minutes is not recorded. Take a short break.', 'tempo-focus');
           return;
         }
+        const minutes = Math.max(1, Math.round(totalMs / 60_000));
         addFocusSession({
-          minutes: Math.max(1, Math.round(totalMs / 60_000)),
+          minutes,
           taskId: t.taskId ?? undefined,
           kind: 'pomodoro',
           startedAt: new Date(startedMs).toISOString(),
           endedAt: new Date(endKey).toISOString(),
           segments: segs.map((s) => ({ start: new Date(s.start).toISOString(), end: new Date(s.end).toISOString() })),
         });
+        announceFocusFinished({ taskId: t.taskId, kind: 'pomodoro', minutes });
         const nextCycle = t.cycle + 1;
         const earnLong = nextCycle >= breakEvery;
         finishFocusSession(earnLong, durations, breakEvery, autoStart);

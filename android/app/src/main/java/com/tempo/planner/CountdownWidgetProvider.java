@@ -3,6 +3,7 @@ package com.tempo.planner;
 import android.appwidget.AppWidgetManager;
 import android.appwidget.AppWidgetProvider;
 import android.content.Context;
+import android.content.Intent;
 import android.view.View;
 import android.widget.RemoteViews;
 import java.text.SimpleDateFormat;
@@ -22,6 +23,14 @@ public class CountdownWidgetProvider extends AppWidgetProvider {
     @Override
     public void onUpdate(Context context, AppWidgetManager appWidgetManager, int[] appWidgetIds) {
         for (int id : appWidgetIds) render(context, appWidgetManager, id);
+    }
+
+    @Override
+    public void onReceive(Context context, Intent intent) {
+        super.onReceive(context, intent);
+        if (intent != null && TodayWidgetProvider.isDateChange(intent.getAction())) {
+            TodayWidgetProvider.renderOwn(context, CountdownWidgetProvider.class);
+        }
     }
 
     @Override
@@ -45,15 +54,22 @@ public class CountdownWidgetProvider extends AppWidgetProvider {
         Context ctx = context.getApplicationContext();
         RemoteViews views = new RemoteViews(ctx.getPackageName(), R.layout.widget_countdown);
         JSONObject snapshot = TodayWidgetProvider.readSnapshot(ctx);
-        WidgetStyle style = WidgetStyle.fromSnapshot(snapshot);
+        WidgetStyle style = WidgetStyle.fromSnapshot(ctx, snapshot);
 
-        style.apply(views, R.id.widget_countdown_root, R.id.widget_countdown_accent, R.id.widget_countdown_label);
+        style.apply(views, ctx, manager, appWidgetId, R.id.widget_countdown_accent, R.id.widget_countdown_label);
         views.setTextColor(R.id.widget_countdown_date, style.muted);
         views.setTextColor(R.id.widget_countdown_small, style.muted);
         views.setTextColor(R.id.widget_countdown_empty, style.muted);
         views.setTextColor(R.id.widget_countdown_title, style.text);
         views.setTextColor(R.id.widget_countdown_config, style.accent);
         views.setTextColor(R.id.widget_countdown_big, style.accent);
+        style.textSize(views, R.id.widget_countdown_date, 12f);
+        style.textSize(views, R.id.widget_countdown_title, 16f);
+        style.textSize(views, R.id.widget_countdown_big, 34f);
+        style.textSize(views, R.id.widget_countdown_small, 12f);
+        style.textSize(views, R.id.widget_countdown_empty, 13f);
+        style.textSize(views, R.id.widget_countdown_config, 11f);
+        if (!style.details) views.setViewVisibility(R.id.widget_countdown_date, View.GONE);
 
         String countdownId = WidgetStore.getWidgetCountdownId(ctx, appWidgetId);
         if (countdownId.isEmpty()) {
@@ -103,6 +119,7 @@ public class CountdownWidgetProvider extends AppWidgetProvider {
 
         views.setViewVisibility(R.id.widget_countdown_empty, View.GONE);
         views.setViewVisibility(R.id.widget_countdown_config, View.VISIBLE);
+        views.setViewVisibility(R.id.widget_countdown_date, style.details ? View.VISIBLE : View.GONE);
         views.setTextViewText(R.id.widget_countdown_label, "Countdown");
         views.setTextViewText(R.id.widget_countdown_date, prettyDate(calc.dateKey, time));
         views.setTextViewText(R.id.widget_countdown_title, cd.optString("title", "Countdown"));

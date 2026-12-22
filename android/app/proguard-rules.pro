@@ -19,3 +19,12 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Tempo app classes: widgets, plugins and the notification receiver are reached by Android and the WebView bridge.
+-keep class com.tempo.planner.** { *; }
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+# Capacitor bridge uses reflection for plugins.
+-keep class com.getcapacitor.** { *; }
+-keep class * extends android.appwidget.AppWidgetProvider { *; }

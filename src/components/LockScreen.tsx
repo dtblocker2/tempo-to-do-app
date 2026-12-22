@@ -50,7 +50,7 @@ export function LockScreen({ onUnlock }: { onUnlock: () => void }) {
         <button className="btn btn-primary lock-submit" type="submit" disabled={!pin.trim() || busy}>
           <KeyRound size={16} /> {busy ? 'Checking…' : 'Unlock'}
         </button>
-        <p className="lock-note">The PIN guards this screen on this device. Your data stays in this browser. If you forget the PIN, clear this site's browser data to start fresh.</p>
+        <p className="lock-note">The PIN only locks this screen. It does not encrypt your data. Your tasks, diary entries and backup files stay as plain text on this device. If you forget the PIN, you must clear this site's data to start again, and that deletes your Tempo data.</p>
       </form>
     </div>
   );

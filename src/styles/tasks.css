@@ -991,6 +991,12 @@
   filter: brightness(1.12);
 }
 
+.timeline-bar.is-repeat,
+.timeline-bar.is-projected {
+  outline: 1px solid var(--bar-color, var(--accent));
+  outline-offset: -1px;
+}
+
 .timeline-bar.is-dragging {
   z-index: 6;
   cursor: grabbing;

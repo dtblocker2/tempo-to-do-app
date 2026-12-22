@@ -13,7 +13,7 @@ export const smartMeta: Record<string, { label: string; sub: string }> = {
 export function navTitle(nav: NavTarget, data: AppData): string {
   switch (nav.kind) {
     case 'home':
-      return 'Today';
+      return 'Overview';
     case 'smart':
       return smartMeta[nav.id]?.label ?? 'Tasks';
     case 'list':
@@ -42,6 +42,8 @@ export function navTitle(nav: NavTarget, data: AppData): string {
       return 'Statistics';
     case 'guide':
       return 'Guide';
+    case 'trash':
+      return 'Trash';
     case 'account':
       return 'My account';
     default:

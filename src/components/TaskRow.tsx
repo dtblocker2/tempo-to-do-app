@@ -15,7 +15,7 @@ import {
 import type { Priority, Task } from '../types';
 import { shortDate } from '../lib/date';
 import { useStore } from '../lib/store';
-import { isOverdue, PRIORITY_COLOR, PRIORITY_LABEL, subtaskProgress, taskTimeLabel } from '../lib/tasks';
+import { isOverdue, PRIORITY_COLOR, PRIORITY_LABEL, repeatDaysSummary, subtaskProgress, taskTimeLabel } from '../lib/tasks';
 import { useUi } from '../lib/ui';
 import { AvatarStack } from './Avatar';
 import { ListGlyph } from './ListIcon';
@@ -24,6 +24,8 @@ import { TaskActionsSheet } from './TaskActionsSheet';
 interface TaskRowProps {
   task: Task;
   showList?: boolean;
+  occurrenceDate?: string;
+  occurrenceIndex?: number;
   draggable?: boolean;
   onDragStart?: (e: DragEvent<HTMLDivElement>) => void;
   onDragEnd?: (e: DragEvent<HTMLDivElement>) => void;
@@ -38,14 +40,20 @@ interface TaskRowProps {
 
 const NEXT_PRIORITY: Record<Priority, Priority> = { none: 'low', low: 'medium', medium: 'high', high: 'none' };
 
-export function TaskRow({ task, showList = true, draggable = false, onDragStart, onDragEnd, onDragOver, onDrop, className = '', selectable = false, selected = false, onToggleSelect }: TaskRowProps) {
-  const { data, toggleTask, updateTask, markTaskWontDo } = useStore();
+export function TaskRow({ task, showList = true, occurrenceDate, occurrenceIndex, draggable = false, onDragStart, onDragEnd, onDragOver, onDrop, className = '', selectable = false, selected = false, onToggleSelect }: TaskRowProps) {
+  const { data, toggleTask, toggleTaskOccurrence, updateTask, markTaskWontDo } = useStore();
   const { openTask } = useUi();
   const list = data.lists.find((l) => l.id === task.listId);
   const overdue = isOverdue(task);
   const doneSubtasks = task.subtasks.filter((s) => s.done).length;
   const progress = subtaskProgress(task);
   const timeLabel = taskTimeLabel(task);
+  const repeatLabel = task.repeat !== 'none' ? repeatDaysSummary(task.repeat, task.repeatEvery, task.repeatDays) : '';
+  const repeatLimitLabel = [
+    repeatLabel,
+    task.repeatUntil ? `until ${shortDate(task.repeatUntil)}` : '',
+    task.repeatCount ? `${task.repeatIndex ?? 1} of ${task.repeatCount} times` : '',
+  ].filter(Boolean).join(' · ');
 
   // Long press (touch or mouse) or right click opens the quick actions sheet.
   const [sheetOpen, setSheetOpen] = useState(false);
@@ -84,7 +92,7 @@ export function TaskRow({ task, showList = true, draggable = false, onDragStart,
     if (e.target !== e.currentTarget) return;
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
-      openTask(task.id);
+      openTask(task.id, occurrenceDate ?? null);
     }
   };
 
@@ -107,7 +115,7 @@ export function TaskRow({ task, showList = true, draggable = false, onDragStart,
           onToggleSelect?.(task.id);
           return;
         }
-        openTask(task.id);
+        openTask(task.id, occurrenceDate ?? null);
       }}
       onKeyDown={onKeyDown}
       onPointerDown={startPress}
@@ -126,7 +134,7 @@ export function TaskRow({ task, showList = true, draggable = false, onDragStart,
       onDragOver={onDragOver}
       onDrop={onDrop}
     >
-      {sheetOpen && !selectable && <TaskActionsSheet task={task} onClose={() => setSheetOpen(false)} />}
+      {sheetOpen && !selectable && <TaskActionsSheet task={task} occurrenceDate={occurrenceDate} onClose={() => setSheetOpen(false)} />}
       {selectable && (
         <button
           type="button"
@@ -143,7 +151,8 @@ export function TaskRow({ task, showList = true, draggable = false, onDragStart,
         onClick={(e) => {
           e.stopPropagation();
           if (task.wontDo) return;
-          toggleTask(task.id);
+          if (occurrenceDate) toggleTaskOccurrence(task.id, occurrenceDate, occurrenceIndex);
+          else toggleTask(task.id);
         }}
         aria-label={task.completed ? `Mark “${task.title}” as active` : `Complete “${task.title}”`}
         aria-pressed={task.completed}
@@ -185,7 +194,11 @@ export function TaskRow({ task, showList = true, draggable = false, onDragStart,
             <span className="meta-icon" title="Has notes"><StickyNote size={13} /></span>
           )}
           {task.repeat !== 'none' && (
-            <span className="meta-icon" title="Repeating task"><Repeat2 size={13} /></span>
+            <span className="meta-chip meta-repeat" title={repeatLimitLabel || 'Repeating task'}>
+              <Repeat2 size={13} />
+              {repeatLabel}
+              {task.repeatCount ? ` (${task.repeatIndex ?? 1}/${task.repeatCount})` : ''}
+            </span>
           )}
           {task.reminders.length > 0 && !task.completed && (
             <span className="meta-icon" title="Reminder set"><Bell size={13} /></span>

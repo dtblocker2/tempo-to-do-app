@@ -23,7 +23,7 @@ import type {
 } from '../types';
 import { dateKey, parseKey } from './date';
 
-export const APP_VERSION = 6;
+export const APP_VERSION = 7;
 
 const now = new Date();
 const day = (n: number) => dateKey(addDays(now, n));
@@ -50,12 +50,25 @@ export const collaborators: Collaborator[] = [
   { id: 'u-sam', name: 'Sam Rivera', email: 'sam@tempo.app', color: '#d98a12', initials: 'SR' },
 ];
 
+/** Default chore list. Chores are optional tasks and stay separate from statistics. */
+export const CHORES_LIST: TaskList = {
+  id: 'chores',
+  name: 'Chores',
+  color: '#0ea5b7',
+  icon: 'ShoppingBag',
+  background: 'mint',
+  members: ['u-alex'],
+  description: 'Optional home duties. Kept out of statistics.',
+  chore: true,
+};
+
 export const lists: TaskList[] = [
   { id: 'inbox', name: 'Inbox', color: '#64748b', icon: 'Inbox', background: 'mist', members: ['u-alex', 'u-jamie'], description: 'A place for things that arrive before they find a home.' },
   { id: 'work', name: 'Work', color: '#4f6ef7', icon: 'Briefcase', background: 'ocean', members: ['u-alex', 'u-jamie', 'u-priya', 'u-sam'], description: 'Projects, people, and the work that moves them forward.' },
   { id: 'personal', name: 'Personal', color: '#ef7a6b', icon: 'Home', background: 'peach', members: ['u-alex', 'u-priya'], description: 'A quieter list for everyday life.' },
   { id: 'learning', name: 'Learning', color: '#8b5cf6', icon: 'BookOpen', background: 'lavender', members: ['u-alex', 'u-sam'], description: 'Courses, books, and ideas worth sitting with.' },
   { id: 'studio', name: 'Studio', color: '#0e9f76', icon: 'Rocket', background: 'mint', members: ['u-alex', 'u-priya', 'u-jamie'], description: 'The side project that keeps getting more interesting.' },
+  CHORES_LIST,
 ];
 
 type SeedTask = Partial<Task> & { id: string; title: string; listId: string; order: number };
@@ -471,6 +484,14 @@ export const defaultSettings: Settings = {
   collapseInactive: false,
   widgetTheme: 'simple',
   widgetDye: 'blue',
+  widgetTone: 'light',
+  widgetOpacity: 100,
+  widgetRadius: 24,
+  widgetFontScale: 1,
+  widgetDensity: 'comfortable',
+  widgetAccentBar: true,
+  widgetDetails: true,
+  widgetQuickActions: true,
 };
 
 export function createSeedData(): AppData {

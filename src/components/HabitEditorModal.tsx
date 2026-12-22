@@ -22,7 +22,7 @@ const KINDS: { id: HabitKind; label: string; hint: string }[] = [
   { id: 'duration', label: 'Duration each day', hint: 'Add minutes. Reaching the minimum completes the day.' },
 ];
 
-export function HabitEditorModal({ habitId }: { habitId?: string }) {
+export function HabitEditorModal({ habitId, period: initialPeriod }: { habitId?: string; period?: HabitPeriod }) {
   const { data, addHabit, updateHabit, deleteHabit, notify } = useStore();
   const { closeModal } = useUi();
   const existing = habitId ? data.habits.find((h) => h.id === habitId) : undefined;
@@ -30,9 +30,9 @@ export function HabitEditorModal({ habitId }: { habitId?: string }) {
   const [name, setName] = useState(existing?.name ?? '');
   const [icon, setIcon] = useState(existing?.icon ?? 'PersonStanding');
   const [color, setColor] = useState(existing?.color ?? LIST_COLORS[1]);
-  const [period, setPeriod] = useState<HabitPeriod>(existing?.period ?? 'daily');
+  const [period, setPeriod] = useState<HabitPeriod>(existing?.period ?? initialPeriod ?? 'daily');
   const [kind, setKind] = useState<HabitKind>(existing?.kind ?? 'check');
-  const [target, setTarget] = useState(existing?.target ?? 5);
+  const [target, setTarget] = useState(existing?.target ?? (initialPeriod === 'yearly' ? 12 : initialPeriod === 'monthly' ? 4 : 5));
   const [countTarget, setCountTarget] = useState(existing?.countTarget ?? 3);
   const [durationTarget, setDurationTarget] = useState(existing?.durationTarget ?? 15);
   const [unit, setUnit] = useState(existing?.unit ?? '');

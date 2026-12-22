@@ -34,20 +34,16 @@ public class TimelineWidgetProvider extends AppWidgetProvider {
         render(context, appWidgetManager, appWidgetId);
     }
 
-    /** Redraw on date, clock or time zone changes so the widget moves to the new day at midnight. */
     @Override
     public void onReceive(Context context, Intent intent) {
         super.onReceive(context, intent);
-        if (intent == null) return;
-        String action = intent.getAction();
-        if (Intent.ACTION_DATE_CHANGED.equals(action)
-            || Intent.ACTION_TIME_CHANGED.equals(action)
-            || Intent.ACTION_TIMEZONE_CHANGED.equals(action)) {
-            Context app = context.getApplicationContext();
-            AppWidgetManager manager = AppWidgetManager.getInstance(app);
-            int[] ids = manager.getAppWidgetIds(new ComponentName(app, TimelineWidgetProvider.class));
-            for (int id : ids) render(app, manager, id);
+        if (intent != null && TodayWidgetProvider.isDateChange(intent.getAction())) {
+            TodayWidgetProvider.renderOwn(context, TimelineWidgetProvider.class);
         }
+    }
+
+    static int configRequestCode(int appWidgetId) {
+        return TodayWidgetProvider.requestCode("tlcfg:", String.valueOf(appWidgetId), 740000);
     }
 
     static int maxRows(AppWidgetManager manager, int appWidgetId) {
@@ -64,19 +60,33 @@ public class TimelineWidgetProvider extends AppWidgetProvider {
         RemoteViews views = new RemoteViews(ctx.getPackageName(), R.layout.widget_timeline);
         views.setOnClickPendingIntent(R.id.widget_timeline_root, TodayWidgetProvider.openApp(ctx, "calendar", null, 1031));
         views.setOnClickPendingIntent(R.id.widget_timeline_header, TodayWidgetProvider.openApp(ctx, "calendar", null, 1031));
+        views.setOnClickPendingIntent(
+            R.id.widget_timeline_config,
+            TodayWidgetProvider.openApp(ctx, "widget-config", "timelinefilter", configRequestCode(appWidgetId), appWidgetId)
+        );
         views.removeAllViews(R.id.widget_timeline_rows);
         views.setViewVisibility(R.id.widget_timeline_empty, View.GONE);
         views.setViewVisibility(R.id.widget_timeline_more, View.GONE);
 
         JSONObject snapshot = TodayWidgetProvider.readSnapshot(ctx);
-        WidgetStyle style = WidgetStyle.fromSnapshot(snapshot);
-        style.apply(views, R.id.widget_timeline_root, R.id.widget_timeline_accent, R.id.widget_timeline_title_label);
+        WidgetStyle style = WidgetStyle.fromSnapshot(ctx, snapshot);
+        style.apply(views, ctx, manager, appWidgetId, R.id.widget_timeline_accent, R.id.widget_timeline_title_label);
+        style.textSize(views, R.id.widget_timeline_title_label, 15f);
         views.setTextColor(R.id.widget_timeline_date, style.muted);
         views.setTextColor(R.id.widget_timeline_empty, style.muted);
         views.setTextColor(R.id.widget_timeline_more, style.accent);
+        views.setTextColor(R.id.widget_timeline_config, style.accent);
+        style.textSize(views, R.id.widget_timeline_date, 11f);
+        style.textSize(views, R.id.widget_timeline_empty, 12f);
+        style.textSize(views, R.id.widget_timeline_more, 11f);
+        style.textSize(views, R.id.widget_timeline_config, 11f);
+        views.setViewVisibility(R.id.widget_timeline_config, View.VISIBLE);
+        if (!style.details) views.setViewVisibility(R.id.widget_timeline_date, View.GONE);
 
         String today = new SimpleDateFormat("EEE, d MMM", Locale.getDefault()).format(new Date());
         views.setTextViewText(R.id.widget_timeline_date, today);
+        String timelineFilter = WidgetStore.getWidgetTimelineFilter(ctx, appWidgetId);
+        views.setTextViewText(R.id.widget_timeline_title_label, WidgetLogic.timelineLabel(timelineFilter));
 
         // Pick the item list for the real date: today's list, or the next-day list
         // saved by the app when it was last open yesterday.
@@ -98,6 +108,7 @@ public class TimelineWidgetProvider extends AppWidgetProvider {
             manager.updateAppWidget(appWidgetId, views);
             return;
         }
+        items = WidgetLogic.filterTimeline(items, timelineFilter);
         int total = items.length();
         int maxRows = maxRows(manager, appWidgetId);
         // Leave room for the "+N more" line when some items do not fit.
@@ -117,8 +128,12 @@ public class TimelineWidgetProvider extends AppWidgetProvider {
                 try { color = Color.parseColor(colorStr); } catch (Exception e) { color = Color.parseColor("#4F6EF7"); }
 
                 RemoteViews row = new RemoteViews(ctx.getPackageName(), R.layout.widget_timeline_row);
+                style.row(row, R.id.widget_timeline_row, R.id.widget_timeline_title);
+                style.textSize(row, R.id.widget_timeline_time, 10f);
+                style.textSize(row, R.id.widget_timeline_title, 13f);
                 row.setOnClickPendingIntent(R.id.widget_timeline_row, TodayWidgetProvider.openApp(ctx, "calendar", null, 1031));
                 row.setTextViewText(R.id.widget_timeline_time, time);
+                row.setViewVisibility(R.id.widget_timeline_time, style.details ? View.VISIBLE : View.GONE);
                 row.setTextColor(R.id.widget_timeline_time, style.muted);
                 row.setTextViewText(R.id.widget_timeline_title, title);
                 row.setTextColor(R.id.widget_timeline_title, done ? style.done : style.text);

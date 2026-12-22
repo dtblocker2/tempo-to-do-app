@@ -264,6 +264,23 @@ export function setTimerTask(taskId: string | null) {
   setState({ taskId });
 }
 
+/** Start a short extra focus block (for example 5 more minutes) for the linked task. */
+export function startExtraFocus(minutes: number, taskId: string | null) {
+  const now = Date.now();
+  const secs = Math.max(60, Math.round(minutes * 60));
+  setState({
+    mode: 'focus',
+    running: true,
+    endAt: now + secs * 1000,
+    remaining: secs,
+    elapsed: 0,
+    runStartedAt: now,
+    segments: [],
+    sessionStart: now,
+    taskId,
+  });
+}
+
 export function setTimerCycle(cycle: number) {
   setState({ cycle });
 }

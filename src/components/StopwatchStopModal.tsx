@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Scissors, Check } from 'lucide-react';
 import type { FocusKind, FocusSegment } from '../types';
 import { formatMinLabel } from '../lib/layers';
+import { announceFocusFinished } from '../lib/focusFinish';
 import { trimSegments, type StopwatchResult, type TimerSegment } from '../lib/timer';
 import { useStore } from '../lib/store';
 import { Modal } from './Modal';
@@ -70,6 +71,7 @@ export function StopwatchStopModal({ snapshot, onClose }: { snapshot: StopwatchR
   const keepAll = () => {
     const minutes = saveStopwatch(addFocusSession, snapshot, snapshot.segments);
     notify(`Flow session saved · ${formatMinLabel(minutes)}`, 'success');
+    announceFocusFinished({ taskId: snapshot.taskId, kind: 'stopwatch', minutes });
     onClose();
   };
 
@@ -80,6 +82,7 @@ export function StopwatchStopModal({ snapshot, onClose }: { snapshot: StopwatchR
     }
     const minutes = saveStopwatch(addFocusSession, snapshot, cut.segments);
     notify(`Flow session saved · ${formatMinLabel(minutes)} after cutting paused time`, 'success');
+    announceFocusFinished({ taskId: snapshot.taskId, kind: 'stopwatch', minutes });
     onClose();
   };
 

@@ -1,6 +1,10 @@
 export type Priority = 'none' | 'low' | 'medium' | 'high';
 export type Repeat = 'none' | 'daily' | 'weekdays' | 'weekly' | 'monthly' | 'yearly';
+/** Which repeat days an edit or delete applies to. */
+export type RepeatScope = 'one' | 'future' | 'series';
 export type WidgetTheme = 'minimalist' | 'brutalist' | 'simple';
+export type WidgetTone = 'light' | 'dark' | 'auto';
+export type WidgetDensity = 'compact' | 'comfortable' | 'roomy';
 export type WidgetDye =
   | 'white'
   | 'orange'
@@ -76,6 +80,14 @@ export interface Task {
   repeatDays?: number[];
   /** Original repeat date, kept when one occurrence is moved to another day. */
   repeatAnchorDate?: string;
+  /** Last date a repeating task can land on (YYYY-MM-DD). */
+  repeatUntil?: string;
+  /** Total number of occurrences for a repeating task, including the first one. */
+  repeatCount?: number;
+  /** Which occurrence this task is (1-based). Used to stop at repeatCount. */
+  repeatIndex?: number;
+  /** Repeat dates (YYYY-MM-DD) skipped or replaced. The series hides on these dates. */
+  repeatExceptions?: string[];
   constantReminder: boolean;
   location?: TaskLocation | null;
   quadrant?: 'q1' | 'q2' | 'q3' | 'q4';
@@ -95,6 +107,8 @@ export interface TaskList {
   description?: string;
   /** Sound played for reminders of tasks on this list. Empty or missing uses the global sound. */
   reminderSound?: string;
+  /** Chore lists hold optional tasks. Their completions and focus time stay out of statistics. */
+  chore?: boolean;
 }
 
 export type FilterDue = 'any' | 'today' | 'week' | 'overdue' | 'no-date';
@@ -145,6 +159,8 @@ export interface Habit {
 export interface TaskHistoryEntry {
   id: string;
   taskId: string;
+  /** List of the task when the action happened, used to keep chore history out of statistics. */
+  listId?: string;
   title: string;
   action: 'completed' | 'reopened' | 'wontdo' | 'moved' | 'skipped';
   detail?: string;
@@ -181,6 +197,8 @@ export interface CalendarFeed {
   listId: string;
   color: string;
   lastSyncedAt?: string;
+  /** Last time a sync was tried, used to space out retries after a failure. */
+  lastAttemptAt?: string;
   lastError?: string;
   eventCount?: number;
 }
@@ -503,6 +521,22 @@ export interface Settings {
   collapseInactive?: boolean;
   widgetTheme: WidgetTheme;
   widgetDye: WidgetDye;
+  /** Light, dark, or follow the phone's night mode. */
+  widgetTone?: WidgetTone;
+  /** Background opacity, 0 = clear and 100 = solid. */
+  widgetOpacity?: number;
+  /** Corner roundness in dp. */
+  widgetRadius?: number;
+  /** Text scale, 1 = normal. */
+  widgetFontScale?: number;
+  /** Row spacing. */
+  widgetDensity?: WidgetDensity;
+  /** Show the colour bar at the top of each widget. */
+  widgetAccentBar?: boolean;
+  /** Show times, dates, counts and other secondary text. */
+  widgetDetails?: boolean;
+  /** Show quick action buttons in the Today widget. */
+  widgetQuickActions?: boolean;
 }
 
 export interface Profile {
@@ -548,6 +582,16 @@ export interface AppData {
   taskHistory?: TaskHistoryEntry[];
   /** Monthly spending limit by expense category. */
   budgets?: Record<string, number>;
+  /** Deleted tasks and diary entries. They leave after 30 days. */
+  trash?: TrashItem[];
+}
+
+export interface TrashItem {
+  id: string;
+  kind: 'task' | 'diary';
+  deletedAt: string;
+  title: string;
+  data: Task | DiaryEntry;
 }
 
 export type SmartId = 'today' | 'inbox' | 'next7' | 'all' | 'completed' | 'wontdo';
@@ -568,19 +612,23 @@ export type NavTarget =
   | { kind: 'loans' }
   | { kind: 'stats' }
   | { kind: 'guide' }
-  | { kind: 'account' };
+  | { kind: 'account' }
+  | { kind: 'trash' };
 
 export type ViewMode = 'list' | 'board' | 'timeline';
+
+export type WidgetConfigKind = 'countdown' | 'taskList' | 'habitList' | 'timelineList' | 'goalList' | 'moneyList' | 'heatmapList';
 
 export type SettingsTab = 'appearance' | 'widgets' | 'timeline' | 'notifications' | 'integrations' | 'security' | 'data' | 'shortcuts';
 
 export type ModalState =
   | { type: 'quickAdd'; defaults?: { listId?: string; dueDate?: string; dueTime?: string; text?: string } }
-  | { type: 'list'; listId?: string }
+  | { type: 'list'; listId?: string; chore?: boolean }
   | { type: 'filter'; filterId?: string }
-  | { type: 'habit'; habitId?: string }
+  | { type: 'habit'; habitId?: string; period?: HabitPeriod }
+  | { type: 'habitList' }
   | { type: 'event'; eventId?: string }
-  | { type: 'widgetConfig'; widgetId: number }
+  | { type: 'widgetConfig'; widgetId: number; kind?: WidgetConfigKind }
   | { type: 'share'; listId: string }
   | { type: 'settings'; tab?: SettingsTab }
   | { type: 'shortcuts' }

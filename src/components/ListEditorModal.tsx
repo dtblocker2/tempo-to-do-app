@@ -8,7 +8,7 @@ import { Avatar } from './Avatar';
 import { LIST_BACKGROUNDS, LIST_COLORS, LIST_ICON_NAMES, ListGlyph } from './ListIcon';
 import { Modal } from './Modal';
 
-export function ListEditorModal({ listId }: { listId?: string }) {
+export function ListEditorModal({ listId, chore: choreDefault }: { listId?: string; chore?: boolean }) {
   const { data, addList, updateList, deleteList, notify } = useStore();
   const { openModal, closeModal, navigate, nav } = useUi();
   const existing = listId ? data.lists.find((l) => l.id === listId) : undefined;
@@ -23,13 +23,14 @@ export function ListEditorModal({ listId }: { listId?: string }) {
   const [description, setDescription] = useState(existing?.description ?? '');
   const [members, setMembers] = useState<string[]>(existing?.members ?? [data.currentUserId]);
   const [reminderSound, setReminderSound] = useState(existing?.reminderSound ?? '');
+  const [chore, setChore] = useState(existing?.chore ?? choreDefault ?? false);
 
   const isInbox = existing?.id === 'inbox';
   const canSave = name.trim().length > 0;
 
   const save = () => {
     if (!canSave) return;
-    const payload = { name: name.trim(), icon, color, background, description: description.trim(), members, reminderSound: reminderSound || undefined };
+    const payload = { name: name.trim(), icon, color, background, description: description.trim(), members, reminderSound: reminderSound || undefined, chore: chore || undefined };
     if (existing) {
       updateList(existing.id, payload);
       notify('List updated', 'success');
@@ -145,6 +146,14 @@ export function ListEditorModal({ listId }: { listId?: string }) {
             </button>
           </div>
         </div>
+
+        <label className="chore-toggle">
+          <input type="checkbox" checked={chore} onChange={(e) => setChore(e.target.checked)} />
+          <span>
+            <strong>Chore list</strong>
+            <em>Chores are optional. Their completions and focus time stay out of statistics, but still show on the calendar timeline.</em>
+          </span>
+        </label>
 
         <div className="form-field">
           <span>Members <em>people who can see this list</em></span>

@@ -72,6 +72,7 @@ export function DiaryEntryView({ entry, customFonts, onPatch, onDelete, onImport
   const [fileViewer, setFileViewer] = useState<Attachment | null>(null);
   const [pdfPages, setPdfPages] = useState<string[]>([]);
   const [pdfLoading, setPdfLoading] = useState(false);
+  const [annotatePage, setAnnotatePage] = useState(0);
   const [annotateSource, setAnnotateSource] = useState<Attachment | null>(null);
 
   const textColor = entry.color === '#ffffff' ? '#1b2033' : entry.color;
@@ -197,7 +198,7 @@ export function DiaryEntryView({ entry, customFonts, onPatch, onDelete, onImport
     }
   };
 
-  const annotateAttachment = async (att: Attachment) => {
+  const annotateAttachment = async (att: Attachment, pageIndex = 0) => {
     const isPdf = att.type === 'application/pdf' || att.name.toLowerCase().endsWith('.pdf');
     const isImage = att.type.startsWith('image/');
     if (!isPdf && !isImage) {
@@ -209,11 +210,11 @@ export function DiaryEntryView({ entry, customFonts, onPatch, onDelete, onImport
       let width = 0;
       let height = 0;
       if (isPdf) {
-        const rendered = await renderPdfPageToImage(att.dataUrl, 0, 1.5);
+        // Render the page the user chose, so every page can be annotated on its own.
+        const rendered = await renderPdfPageToImage(att.dataUrl, pageIndex, 1.5);
         dataUrl = rendered.dataUrl;
         width = rendered.width;
         height = rendered.height;
-        if (rendered.numPages > 1) notify(`Showing page 1 of ${rendered.numPages}`, 'default');
       } else {
         const img = new Image();
         await new Promise<void>((resolve, reject) => {
@@ -226,6 +227,7 @@ export function DiaryEntryView({ entry, customFonts, onPatch, onDelete, onImport
       }
       const doc = docFromImage(dataUrl, Math.max(320, width || 1000), Math.max(320, height || 640));
       setAnnotateDoc(doc);
+      setAnnotatePage(pageIndex);
       setAnnotateSource(att);
       setCanvasOpen(true);
     } catch {
@@ -550,7 +552,13 @@ export function DiaryEntryView({ entry, customFonts, onPatch, onDelete, onImport
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxHeight: '70vh', overflow: 'auto' }}>
                   {pdfPages.map((page, i) => (
-                    <img key={i} src={page} alt={`Page ${i + 1}`} style={{ width: '100%', borderRadius: 6, border: '1px solid var(--border)' }} />
+                    <div key={i} className="pdf-page">
+                      <img src={page} alt={`Page ${i + 1}`} style={{ width: '100%', borderRadius: 6, border: '1px solid var(--border)' }} />
+                      <div className="pdf-page-foot">
+                        <span>Page {i + 1} of {pdfPages.length}</span>
+                        <button type="button" className="btn btn-soft btn-sm" onClick={() => { const att = fileViewer; setFileViewer(null); void annotateAttachment(att, i); }}><PenTool size={13} /> Annotate this page</button>
+                      </div>
+                    </div>
                   ))}
                 </div>
               )
@@ -559,7 +567,7 @@ export function DiaryEntryView({ entry, customFonts, onPatch, onDelete, onImport
               <a href={fileViewer.dataUrl} download={fileViewer.name} className="btn btn-primary">Download {fileViewer.name}</a>
             )}
             <div className="diary-viewer-actions">
-              {(fileViewer.type.startsWith('image/') || fileViewer.type === 'application/pdf' || fileViewer.name.toLowerCase().endsWith('.pdf')) && (
+              {fileViewer.type.startsWith('image/') && (
                 <button type="button" className="btn btn-soft btn-sm" onClick={() => { const att = fileViewer; setFileViewer(null); void annotateAttachment(att); }}><PenTool size={14} /> Annotate</button>
               )}
               <a href={fileViewer.dataUrl} download={fileViewer.name} className="btn btn-ghost btn-sm"><Upload size={14} /> Save</a>
@@ -583,14 +591,17 @@ export function DiaryEntryView({ entry, customFonts, onPatch, onDelete, onImport
           fallbackImage={annotateDoc ? undefined : entry.drawing}
           title={entry.title || prettyDay(entry.date)}
           customFonts={customFonts.map((f) => ({ name: f.name, family: f.family }))}
-          onClose={() => { setCanvasOpen(false); setAnnotateDoc(null); setAnnotateSource(null); }}
+          onClose={() => { setCanvasOpen(false); setAnnotateDoc(null); setAnnotateSource(null); setAnnotatePage(0); }}
           onSave={(doc, preview) => {
             if (annotateSource) {
               const baseName = annotateSource.name.replace(/\.[^.]+$/, '');
-              const next = [...(entry.attachments ?? []), { id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, name: `${baseName}-annotated.png`, type: 'image/png', dataUrl: preview }];
+              const isPdfSource = annotateSource.type === 'application/pdf' || annotateSource.name.toLowerCase().endsWith('.pdf');
+              const pageSuffix = isPdfSource ? `-page-${annotatePage + 1}` : '';
+              const next = [...(entry.attachments ?? []), { id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, name: `${baseName}${pageSuffix}-annotated.png`, type: 'image/png', dataUrl: preview }];
               onPatch({ attachments: next });
               setAnnotateSource(null);
-              notify('Annotated image saved to entry attachments', 'success');
+              setAnnotatePage(0);
+              notify(isPdfSource ? `Annotated page ${annotatePage + 1} saved to entry attachments` : 'Annotated image saved to entry attachments', 'success');
             } else {
               onPatch({ kind: 'drawing', canvas: doc, drawing: preview, style: 'plain' });
               notify('Drawing saved to your entry', 'success');

@@ -241,16 +241,39 @@ export function parseTaskInput(raw: string, lists: TaskList[], now = new Date(),
     text = text.replace(/\b(noon|midday)\b/i, ' ');
   }
 
+  // "for 2 hours after lunch": lunch, dinner, breakfast and work have a usual time.
+  let afterWordEnd: number | null = null;
+  const afterMatch = text.match(/\b(?:right\s+)?after\s+(breakfast|lunch|dinner|work)\b/i);
+  if (afterMatch && !dueTime) {
+    const afterTimes: Record<string, number> = { breakfast: 9 * 60, lunch: 13 * 60, dinner: 19 * 60, work: 17 * 60 + 30 };
+    const afterName = afterMatch[1].toLowerCase();
+    const startMin = afterTimes[afterName];
+    if (startMin !== undefined) {
+      dueTime = formatTimeToken(startMin);
+      afterWordEnd = startMin + (durationMin ?? 60);
+      matched.push(`After ${afterName}, ${formatTimeToken(startMin)}`);
+      text = text.replace(afterMatch[0], ' ');
+    }
+  }
+
   // Time range: "attend lecture from 11 to 13" becomes 11:00 for 2 hours.
+  // "make task x from 1:00 pm to 7:00 pm" becomes 1:00 PM for 6 hours.
+  let rangeEndMinutes: number | null = null;
   const rangeMatch = text.match(/\b(?:from\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?:to|until|till|–|-)\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b/i);
   if (rangeMatch) {
     const matchedText = rangeMatch[0];
     const accepted = /from/i.test(matchedText) || /:/.test(matchedText) || /am|pm/i.test(matchedText);
     if (accepted) {
-      const start = parseTimeToken(rangeMatch[1]);
-      const endRaw = parseTimeToken(rangeMatch[2]);
-      if (start !== null && endRaw !== null) {
-        let end = endRaw;
+      const startHasMeridiem = /(?:am|pm)/i.test(rangeMatch[1]);
+      const endHasMeridiem = /(?:am|pm)/i.test(rangeMatch[2]);
+      let start = parseTimeToken(rangeMatch[1]);
+      let end = parseTimeToken(rangeMatch[2]);
+      if (start !== null && end !== null) {
+        // "from 1 to 7 pm": the end time carries the meridian for both times.
+        if (!startHasMeridiem && endHasMeridiem && /pm/i.test(rangeMatch[2])) {
+          const hour = Math.floor(start / 60);
+          if (hour > 0 && hour < 12 && start + 12 * 60 <= end) start += 12 * 60;
+        }
         if (end <= start) {
           end += 12 * 60;
           if (end <= start) end += 12 * 60;
@@ -259,6 +282,7 @@ export function parseTaskInput(raw: string, lists: TaskList[], now = new Date(),
         if (duration > 0 && duration <= 24 * 60) {
           dueTime = formatTimeToken(start);
           durationMin = duration;
+          rangeEndMinutes = end % (24 * 60);
           matched.push(`${formatTimeToken(start)} – ${formatTimeToken(end)}`);
           text = text.replace(matchedText, ' ');
         }
@@ -279,6 +303,17 @@ export function parseTaskInput(raw: string, lists: TaskList[], now = new Date(),
     }
   }
 
+  // A time range or an "after lunch" time with no date starts today when it is
+  // still ahead, else tomorrow.
+  const defaultEnd = rangeEndMinutes ?? afterWordEnd;
+  if (!dueDate && defaultEnd !== null) {
+    const nowMinutes = now.getHours() * 60 + now.getMinutes();
+    const day = defaultEnd <= nowMinutes
+      ? new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1)
+      : now;
+    dueDate = format(day, 'yyyy-MM-dd');
+  }
+
   let title = text
     .replace(/\s+/g, ' ')
     .replace(/^[,\s;:.\-–—]+|[,\s;:.\-–—]+$/g, '')
@@ -289,4 +324,78 @@ export function parseTaskInput(raw: string, lists: TaskList[], now = new Date(),
   if (!title) title = raw.trim();
 
   return { title, dueDate, dueTime, priority, tags, listId, repeat, repeatEvery, durationMin, matched: Array.from(new Set(matched)) };
+}
+
+export interface ParsedMoveCommand {
+  /** Words that name the task to move, for example "gym". */
+  query: string;
+  dueDate?: string;
+  dueTime?: string;
+  durationMin?: number;
+  matched: string[];
+}
+
+/**
+ * Reads a reschedule request such as "move gym to 6pm" or
+ * "move gym to tomorrow 9am for 45m". Returns null for normal task text.
+ */
+export function parseMoveCommand(raw: string, lists: TaskList[], now = new Date()): ParsedMoveCommand | null {
+  const match = raw.trim().match(/^move\s+(.+?)\s+(?:to|until|till)\s+(.+)$/i);
+  if (!match) return null;
+  const query = match[1]
+    .trim()
+    .replace(/^(?:the|my|a)\s+/i, '')
+    .replace(/^task\s+/i, '')
+    .replace(/\s+task$/i, '')
+    .trim();
+  const target = match[2].trim();
+  if (!query || !target) return null;
+  const parsed = parseTaskInput(target, lists, now, { commands: false });
+  if (!parsed.dueDate && !parsed.dueTime) return null;
+  let dueDate = parsed.dueDate;
+  if (!dueDate && parsed.dueTime) {
+    // A bare time with no date: today when it is still ahead, else tomorrow.
+    const [h, m] = parsed.dueTime.split(':').map(Number);
+    const targetMin = (h || 0) * 60 + (m || 0);
+    const nowMinutes = now.getHours() * 60 + now.getMinutes();
+    const day = targetMin <= nowMinutes
+      ? new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1)
+      : now;
+    dueDate = format(day, 'yyyy-MM-dd');
+  }
+  return { query, dueDate, dueTime: parsed.dueTime, durationMin: parsed.durationMin, matched: parsed.matched };
+}
+
+/** True when a piece of text carries its own time, date, repeat or tag. */
+function hasOwnCue(part: string, now: Date): boolean {
+  if (/\b(today|tomorrow|tonight|noon|midday|every|at\s+\d|\d{1,2}\s*(?:am|pm)|\d{1,2}:\d{2})\b/i.test(part)) return true;
+  if (/(^|\s)[!#@][\p{L}\d]/u.test(part)) return true;
+  return chrono.parse(part, now, { forwardDate: true }).length > 0;
+}
+
+/**
+ * Parse one sentence that may hold more than one task.
+ * Clear separators: ";", a new line, "then", "and also". A plain " and "
+ * splits only when the second part has its own time, date, tag or priority, so
+ * "buy bread and milk" stays one task.
+ */
+export function parseTaskInputs(raw: string, lists: TaskList[], now = new Date(), options: ParseOptions = {}): ParsedTask[] {
+  const text = raw.trim();
+  if (!text) return [];
+  let parts: string[];
+  if (/[;\n]|\bthen\b|\band\s+also\b/i.test(text)) {
+    parts = text.split(/\s*(?:;|\n|\bthen\b|\band\s+also\b)\s*/i);
+  } else if (/\s+and\s+/i.test(text)) {
+    const chunks = text.split(/\s+and\s+/i);
+    if (chunks.length === 2 && chunks[0].trim() && chunks[1].trim() && hasOwnCue(chunks[1], now)) {
+      parts = chunks;
+    } else {
+      parts = [text];
+    }
+  } else {
+    parts = [text];
+  }
+  const cleaned = parts.map((p) => p.trim()).filter(Boolean);
+  if (cleaned.length <= 1) return [parseTaskInput(text, lists, now, options)];
+  return cleaned.map((part) => parseTaskInput(part, lists, now, options));
 }

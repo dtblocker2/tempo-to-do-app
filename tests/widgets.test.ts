@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { advanceRepeat, countdownLabel, nextCountdownTarget } from '../src/lib/countdown';
 import { buildWidgetSnapshot } from '../src/lib/widgetSnapshot';
-import { MINECRAFT_DYES, WIDGET_THEMES } from '../src/lib/widgets';
+import { MINECRAFT_DYES, TASK_WIDGET_BUILTIN_FILTERS, WIDGET_THEMES } from '../src/lib/widgets';
 import { createSeedData, defaultSettings } from '../src/lib/seed';
 import { dateKey } from '../src/lib/date';
 
@@ -215,6 +215,33 @@ test('widget task list: pending tasks include undated, exclude completed and won
   assert.ok(!titles.includes('Wont thing'));
 });
 
+test('widget task list: tasks carry list, due date and priority for per-widget filters', () => {
+  const snap = buildWidgetSnapshot(makeData(), now);
+  const task = (snap.allTasks ?? []).find((t) => t.id === 't-today');
+  assert.equal(task?.listId, 'inbox');
+  assert.equal(task?.dueDate, today);
+  assert.equal(task?.priority, 'medium');
+  assert.deepEqual(snap.taskLists?.map((l) => l.id), ['inbox']);
+  assert.ok((snap.completedTasks ?? []).some((t) => t.id === 't-done' && t.done));
+});
+
+test('widget task list: smart filters include their matching task ids', () => {
+  const snap = buildWidgetSnapshot(makeData(), now);
+  const high = snap.taskFilters?.find((f) => f.id === 'f-high');
+  assert.ok(high?.taskIds.includes('t-over'));
+  assert.ok(!high?.taskIds.includes('t-today'));
+  const week = snap.taskFilters?.find((f) => f.id === 'f-week');
+  assert.ok(week?.taskIds.includes('t-today'));
+  assert.ok(!week?.taskIds.includes('t-future'));
+});
+
+test('widget task list: built-in filter ids are unique and complete', () => {
+  assert.deepEqual(
+    TASK_WIDGET_BUILTIN_FILTERS.map((filter) => filter.id),
+    ['all', 'today', 'overdue', 'next7', 'high', 'nodate', 'completed'],
+  );
+});
+
 test('widget heatmap: seven days ending today', () => {
   const snap = buildWidgetSnapshot(makeData(), now);
   assert.equal(snap.heatDays?.length, 7);
@@ -246,6 +273,59 @@ test('widget snapshot: theme and dye come from settings', () => {
 test('default settings include widget theme and dye', () => {
   assert.equal(defaultSettings.widgetTheme, 'simple');
   assert.equal(defaultSettings.widgetDye, 'blue');
+});
+
+test('widget rollover: next day data is saved for midnight', () => {
+  const snap = buildWidgetSnapshot(makeData(), now);
+  assert.equal(snap.nextDay?.date, '2026-06-11');
+  assert.deepEqual(snap.nextDay?.tasks.map((t) => t.id), ['t-over', 't-today']);
+  assert.equal(snap.nextDay?.tasks.find((t) => t.id === 't-today')?.time, 'Overdue · 2:00 PM');
+  assert.equal(snap.nextDay?.taskCount, 2);
+  assert.equal(snap.nextDay?.heatDays.length, 7);
+  assert.equal(snap.nextDay?.heatDays[6].date, '2026-06-11');
+  assert.equal(snap.nextDay?.heatMonth.length, 30);
+  assert.equal(snap.nextDay?.heatMonth[29].date, '2026-06-11');
+  assert.equal(snap.nextDay?.habitTotal, 2);
+  assert.equal(snap.nextDay?.habitDone, 0);
+  assert.equal(snap.nextDay?.goals?.length, 1);
+});
+
+test('widget heatmap: thirty day data ends today', () => {
+  const snap = buildWidgetSnapshot(makeData(), now);
+  assert.equal(snap.heatMonth?.length, 30);
+  assert.equal(snap.heatMonth?.[29].date, today);
+  assert.equal(snap.heatMonth?.[29].count, 1);
+});
+
+test('widget task list: tasks carry raw due time and smart filters store both states', () => {
+  const data = makeData();
+  data.filters = [{ id: 'f-any-high', name: 'Any high', priority: 'high', tags: [], listIds: [], due: 'any', status: 'all' }];
+  const snap = buildWidgetSnapshot(data, now);
+  assert.equal(snap.allTasks?.find((t) => t.id === 't-today')?.dueTime, '14:00');
+  const f = snap.taskFilters?.[0];
+  assert.deepEqual(f?.pendingIds, ['t-over']);
+  assert.deepEqual(f?.completedIds, ['t-over']);
+  assert.deepEqual(f?.taskIds, ['t-over']);
+  assert.deepEqual(f?.nextPendingIds, ['t-over']);
+  assert.deepEqual(f?.nextTaskIds, ['t-over']);
+});
+
+test('widget task list: active-only smart filters do not match completed tasks', () => {
+  const snap = buildWidgetSnapshot(makeData(), now);
+  const high = snap.taskFilters?.find((f) => f.id === 'f-high');
+  assert.deepEqual(high?.pendingIds, ['t-over']);
+  assert.deepEqual(high?.completedIds, []);
+  assert.deepEqual(high?.taskIds, ['t-over']);
+});
+
+test('widget rollover: tomorrow smart filter ids drop tasks that leave the week', () => {
+  const data = makeData();
+  data.filters = [{ id: 'f-week', name: 'This week', priority: 'any', tags: [], listIds: [], due: 'week', status: 'active' }];
+  const snap = buildWidgetSnapshot(data, now);
+  const f = snap.taskFilters?.[0];
+  assert.deepEqual(f?.taskIds, ['t-today']);
+  assert.deepEqual(f?.nextPendingIds, []);
+  assert.deepEqual(f?.nextTaskIds, []);
 });
 
 console.log(`\n${passed} widget checks passed.`);

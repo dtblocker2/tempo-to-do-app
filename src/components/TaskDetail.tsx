@@ -12,6 +12,7 @@ import {
   List as ListIcon,
   MapPin,
   MessageSquare,
+  Navigation,
   Paperclip,
   Plus,
   Repeat2,
@@ -21,19 +22,22 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { Priority, Repeat } from '../types';
+import type { Priority, Repeat, RepeatScope, Task } from '../types';
 import { dateKey, dateTime, fullDate, prettyDay, prettyTime, timeAgo } from '../lib/date';
 import { currentUser, useStore } from '../lib/store';
-import { newSubtask, PRIORITY_COLOR, PRIORITY_LABEL, REMINDER_OPTIONS, repeatEveryValue, REPEAT_LABEL, repeatUnit, uid } from '../lib/tasks';
+import { newSubtask, PRIORITY_COLOR, PRIORITY_LABEL, REMINDER_OPTIONS, repeatEveryValue, repeatOccurrenceOn, REPEAT_LABEL, repeatUnit, uid } from '../lib/tasks';
 import { useUi } from '../lib/ui';
 import { Avatar } from './Avatar';
 import { Markdown } from './Markdown';
+import { Modal } from './Modal';
+import { LocationPickerModal } from './LocationPickerModal';
+import { LocationMapModal } from './LocationMapModal';
 
 const REPEAT_OPTIONS: Repeat[] = ['none', 'daily', 'weekdays', 'weekly', 'monthly', 'yearly'];
 const MAX_FILE = 1_400_000;
 
-export function TaskDetail({ taskId }: { taskId: string }) {
-  const { data, updateTask, toggleTask, deleteTask, duplicateTask, notify } = useStore();
+export function TaskDetail({ taskId, occurrenceDate }: { taskId: string; occurrenceDate?: string }) {
+  const { data, updateTask, updateTaskScoped, deleteTask, deleteTaskScoped, toggleTask, toggleTaskOccurrence, duplicateTask, notify } = useStore();
   const { openTask, openModal } = useUi();
   const task = data.tasks.find((t) => t.id === taskId);
 
@@ -43,6 +47,10 @@ export function TaskDetail({ taskId }: { taskId: string }) {
   const [commentInput, setCommentInput] = useState('');
   const [locationLabel, setLocationLabel] = useState('');
   const [locating, setLocating] = useState(false);
+  const [scope, setScope] = useState<RepeatScope>('series');
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [mapOpen, setMapOpen] = useState(false);
+  const [routeOpen, setRouteOpen] = useState(false);
   const titleRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -52,6 +60,8 @@ export function TaskDetail({ taskId }: { taskId: string }) {
     setTagInput('');
     setCommentInput('');
     setLocationLabel(task?.location?.label ?? '');
+    setMapOpen(false);
+    setRouteOpen(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [taskId]);
 
@@ -59,6 +69,13 @@ export function TaskDetail({ taskId }: { taskId: string }) {
     if (task?.location?.label !== undefined) setLocationLabel(task.location.label);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [task?.location?.label]);
+
+  useEffect(() => {
+    // Opening a future repeat day starts in “just this day” mode.
+    setScope(occurrenceDate && occurrenceDate !== task?.dueDate ? 'one' : 'series');
+    setDeleteOpen(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [taskId, occurrenceDate]);
 
   useEffect(() => {
     const el = titleRef.current;
@@ -75,23 +92,36 @@ export function TaskDetail({ taskId }: { taskId: string }) {
   const subProgress = task.subtasks.length ? Math.round((doneSubtasks / task.subtasks.length) * 100) : 0;
   const dueAt = dateTime(task.dueDate, task.dueTime);
   const hasTimedReminder = task.reminders.length > 0 && !!task.dueTime && !!task.dueDate;
+  const repeats = task.repeat !== 'none' && !!task.dueDate;
+  const occDate = occurrenceDate ?? task.dueDate;
+  const occurrenceIndex = repeats && occDate ? repeatOccurrenceOn(task, occDate)?.index ?? task.repeatIndex : task.repeatIndex;
+
+  // Repeat edits use the chosen scope. A split returns a new task id, so the panel follows it.
+  const applyEdit = (patch: Partial<Task>) => {
+    if (repeats && occDate && scope !== 'series') {
+      const newId = updateTaskScoped(task.id, patch, scope, occDate);
+      if (newId) openTask(newId);
+      return;
+    }
+    updateTask(task.id, patch);
+  };
 
   const addTag = () => {
     const value = tagInput.trim().replace(/^#/, '').replace(/\s+/g, '-').toLowerCase();
     if (!value) return;
-    if (!task.tags.some((t) => t.toLowerCase() === value)) updateTask(task.id, { tags: [...task.tags, value] });
+    if (!task.tags.some((t) => t.toLowerCase() === value)) applyEdit({ tags: [...task.tags, value] });
     setTagInput('');
   };
 
   const addSubtask = () => {
     const value = subtaskInput.trim();
     if (!value) return;
-    updateTask(task.id, { subtasks: [...task.subtasks, newSubtask(value)] });
+    applyEdit({ subtasks: [...task.subtasks, newSubtask(value)] });
     setSubtaskInput('');
   };
 
   const toggleSubtask = (subId: string) => {
-    updateTask(task.id, { subtasks: task.subtasks.map((s) => (s.id === subId ? { ...s, done: !s.done } : s)) });
+    applyEdit({ subtasks: task.subtasks.map((s) => (s.id === subId ? { ...s, done: !s.done } : s)) });
   };
 
   const onFiles = (files: FileList | null) => {
@@ -106,7 +136,7 @@ export function TaskDetail({ taskId }: { taskId: string }) {
         if (typeof reader.result !== 'string') return;
         const current = data.tasks.find((t) => t.id === task.id);
         if (!current) return;
-        updateTask(task.id, {
+        applyEdit({
           attachments: [
             ...current.attachments,
             { id: uid('att'), name: file.name, type: file.type || 'application/octet-stream', dataUrl: reader.result },
@@ -129,9 +159,9 @@ export function TaskDetail({ taskId }: { taskId: string }) {
       (pos) => {
         setLocating(false);
         const label = locationLabel.trim() || 'Pinned place';
-        updateTask(task.id, { location: { label, lat: Number(pos.coords.latitude.toFixed(5)), lng: Number(pos.coords.longitude.toFixed(5)) } });
+        applyEdit({ location: { label, lat: Number(pos.coords.latitude.toFixed(5)), lng: Number(pos.coords.longitude.toFixed(5)) } });
         setLocationLabel(label);
-        notify('Location reminder pinned. Tempo will remind you when you are nearby.', 'success');
+        notify('Location reminder pinned. Tempo will remind you when you are nearby while it is open.', 'success');
       },
       () => {
         setLocating(false);
@@ -144,25 +174,39 @@ export function TaskDetail({ taskId }: { taskId: string }) {
   const submitComment = () => {
     const text = commentInput.trim();
     if (!text) return;
-    updateTask(task.id, {
+    applyEdit({
       comments: [...task.comments, { id: uid('cm'), authorId: data.currentUserId, text, createdAt: new Date().toISOString() }],
     });
     setCommentInput('');
   };
 
   const remove = () => {
+    if (repeats && occDate) {
+      setDeleteOpen(true);
+      return;
+    }
     if (window.confirm(`Delete “${task.title}”? This cannot be undone.`)) {
       deleteTask(task.id);
       openTask(null);
     }
   };
 
+  const removeScoped = (nextScope: RepeatScope) => {
+    deleteTaskScoped(task.id, nextScope, occDate ?? task.dueDate);
+    setDeleteOpen(false);
+    openTask(null);
+  };
+
   return (
+    <>
     <aside className="detail-panel" aria-label="Task details">
       <div className="detail-top">
         <button
           className={`task-check task-check-lg ${task.completed ? 'is-checked' : ''}`}
-          onClick={() => toggleTask(task.id)}
+          onClick={() => {
+            if (repeats && occurrenceDate && occDate && occDate !== task.dueDate) toggleTaskOccurrence(task.id, occDate, occurrenceIndex);
+            else toggleTask(task.id);
+          }}
           aria-label={task.completed ? 'Mark task as active' : 'Complete task'}
         >
           {task.completed && <Check size={17} strokeWidth={3} />}
@@ -196,10 +240,41 @@ export function TaskDetail({ taskId }: { taskId: string }) {
           className={`detail-title ${task.completed ? 'is-completed' : ''}`}
           value={task.title}
           rows={1}
-          onChange={(e) => updateTask(task.id, { title: e.target.value })}
+          onChange={(e) => applyEdit({ title: e.target.value })}
           aria-label="Task title"
           placeholder="Task title"
         />
+
+        {repeats && occDate && (
+          <div className="repeat-scope" role="group" aria-label="Which repeat days to change">
+            <div className="repeat-scope-head">
+              <Repeat2 size={14} />
+              <span>Change applies to</span>
+              {occDate !== task.dueDate && <em>{prettyDay(occDate)}</em>}
+            </div>
+            <div className="repeat-scope-options">
+              <button type="button" className={scope === 'one' ? 'is-active' : ''} onClick={() => setScope('one')} aria-pressed={scope === 'one'}>
+                <strong>Just this day</strong>
+                <em>{prettyDay(occDate)}</em>
+              </button>
+              <button type="button" className={scope === 'future' ? 'is-active' : ''} onClick={() => setScope('future')} aria-pressed={scope === 'future'}>
+                <strong>This and future</strong>
+                <em>From {prettyDay(occDate)}</em>
+              </button>
+              <button type="button" className={scope === 'series' ? 'is-active' : ''} onClick={() => setScope('series')} aria-pressed={scope === 'series'}>
+                <strong>Whole series</strong>
+                <em>Every repeat day</em>
+              </button>
+            </div>
+            <p className="repeat-scope-hint">
+              {scope === 'one'
+                ? `Saves ${prettyDay(occDate)} as its own task. Other repeat days stay the same.`
+                : scope === 'future'
+                  ? 'Ends this series before this day. A new series starts here with your change.'
+                  : 'Changes every day in this series.'}
+            </p>
+          </div>
+        )}
 
         {task.completed && task.completedAt && (
           <div className="detail-completed-banner">
@@ -216,7 +291,7 @@ export function TaskDetail({ taskId }: { taskId: string }) {
                 value={task.listId}
                 onChange={(e) => {
                   const next = data.lists.find((l) => l.id === e.target.value);
-                  updateTask(task.id, { listId: e.target.value });
+                  applyEdit({ listId: e.target.value });
                   if (next) notify(`Moved to ${next.name}`, 'success');
                 }}
                 aria-label="List"
@@ -235,18 +310,18 @@ export function TaskDetail({ taskId }: { taskId: string }) {
                 type="date"
                 className="field field-date"
                 value={task.dueDate ?? ''}
-                onChange={(e) => updateTask(task.id, { dueDate: e.target.value || undefined, ...(e.target.value ? {} : { reminders: [], location: null, constantReminder: false }) })}
+                onChange={(e) => applyEdit({ dueDate: e.target.value || undefined, ...(e.target.value ? {} : { reminders: [], location: null, constantReminder: false }) })}
                 aria-label="Due date"
               />
               <input
                 type="time"
                 className="field field-time"
                 value={task.dueTime ?? ''}
-                onChange={(e) => updateTask(task.id, { dueTime: e.target.value || undefined })}
+                onChange={(e) => applyEdit({ dueTime: e.target.value || undefined })}
                 aria-label="Due time"
               />
               {(task.dueDate || task.dueTime) && (
-                <button className="clear-mini" onClick={() => updateTask(task.id, { dueDate: undefined, dueTime: undefined, reminders: [] })} title="Clear due date" aria-label="Clear due date">
+                <button className="clear-mini" onClick={() => applyEdit({ dueDate: undefined, dueTime: undefined, reminders: [] })} title="Clear due date" aria-label="Clear due date">
                   <X size={13} />
                 </button>
               )}
@@ -263,7 +338,7 @@ export function TaskDetail({ taskId }: { taskId: string }) {
                 className="field field-number"
                 placeholder="—"
                 value={task.durationMin ?? ''}
-                onChange={(e) => updateTask(task.id, { durationMin: e.target.value === '' ? undefined : Math.max(0, Number(e.target.value)) })}
+                onChange={(e) => applyEdit({ durationMin: e.target.value === '' ? undefined : Math.max(0, Number(e.target.value)) })}
                 aria-label="Estimated minutes"
               />
               <span className="prop-hint">minutes</span>
@@ -280,7 +355,7 @@ export function TaskDetail({ taskId }: { taskId: string }) {
                   key={p}
                   className={`priority-opt ${task.priority === p ? 'is-active' : ''}`}
                   style={task.priority === p ? { color: p === 'none' ? 'var(--text)' : PRIORITY_COLOR[p], borderColor: p === 'none' ? 'var(--border-strong)' : PRIORITY_COLOR[p], background: p === 'none' ? 'var(--surface-3)' : `${PRIORITY_COLOR[p]}14` } : undefined}
-                  onClick={() => updateTask(task.id, { priority: p })}
+                  onClick={() => applyEdit({ priority: p })}
                   title={PRIORITY_LABEL[p]}
                 >
                   <Flag size={13} fill={p !== 'none' && task.priority === p ? PRIORITY_COLOR[p] : 'none'} />
@@ -293,23 +368,57 @@ export function TaskDetail({ taskId }: { taskId: string }) {
           <div className="prop-row">
             <div className="prop-label"><Repeat2 size={15} /><span>Repeat</span></div>
             <div className="prop-control">
-              <select className="field field-select" value={task.repeat} onChange={(e) => updateTask(task.id, { repeat: e.target.value as Repeat, ...(e.target.value === 'none' ? { repeatEvery: undefined, repeatAnchorDate: undefined, repeatDays: undefined } : e.target.value !== 'weekly' ? { repeatDays: undefined } : {}) })} aria-label="Repeat rule">
+              <select className="field field-select" value={task.repeat} disabled={scope === 'one'} onChange={(e) => applyEdit({ repeat: e.target.value as Repeat, ...(e.target.value === 'none' ? { repeatEvery: undefined, repeatAnchorDate: undefined, repeatDays: undefined, repeatUntil: undefined, repeatCount: undefined, repeatIndex: undefined } : { repeatIndex: task.repeatIndex ?? 1, ...(e.target.value !== 'weekly' ? { repeatDays: undefined } : {}) }) })} aria-label="Repeat rule">
                 {REPEAT_OPTIONS.map((r) => <option key={r} value={r}>{REPEAT_LABEL[r]}</option>)}
               </select>
               {task.repeat !== 'none' && (
-                <div className="repeat-every-row">
-                  <span>Every</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={365}
-                    className="field field-number"
-                    value={task.repeatEvery ?? 1}
-                    onChange={(e) => updateTask(task.id, { repeatEvery: repeatEveryValue(Number(e.target.value) || 1) })}
-                    aria-label={`Repeat every how many ${repeatUnit(task.repeat)}s`}
-                  />
-                  <span>{repeatUnit(task.repeat)}{repeatEveryValue(task.repeatEvery) === 1 ? '' : 's'}</span>
-                </div>
+                <>
+                  <div className="repeat-every-row">
+                    <span>Every</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={365}
+                      className="field field-number"
+                      value={task.repeatEvery ?? 1}
+                      onChange={(e) => applyEdit({ repeatEvery: repeatEveryValue(Number(e.target.value) || 1) })}
+                      aria-label={`Repeat every how many ${repeatUnit(task.repeat)}s`}
+                    />
+                    <span>{repeatUnit(task.repeat)}{repeatEveryValue(task.repeatEvery) === 1 ? '' : 's'}</span>
+                  </div>
+                  <div className="repeat-every-row">
+                    <span>Ends on</span>
+                    <input
+                      type="date"
+                      className="field field-date"
+                      value={task.repeatUntil ?? ''}
+                      min={task.dueDate}
+                      onChange={(e) => applyEdit({ repeatUntil: e.target.value || undefined })}
+                      aria-label="Repeat end date"
+                    />
+                    {task.repeatUntil && (
+                      <button type="button" className="clear-mini" onClick={() => applyEdit({ repeatUntil: undefined })} title="Clear repeat end date" aria-label="Clear repeat end date"><X size={13} /></button>
+                    )}
+                  </div>
+                  <div className="repeat-every-row">
+                    <span>or ends after</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={999}
+                      className="field field-number"
+                      placeholder="∞"
+                      value={task.repeatCount ?? ''}
+                      onChange={(e) => applyEdit({ repeatCount: e.target.value === '' ? undefined : Math.max(1, Math.round(Number(e.target.value))), repeatIndex: task.repeatIndex ?? 1 })}
+                      aria-label="Number of times to repeat"
+                    />
+                    <span>{task.repeatCount === 1 ? 'time' : 'times'}</span>
+                  </div>
+                  <p className="prop-hint">
+                    {task.repeatCount ? `Occurrence ${task.repeatIndex ?? 1} of ${task.repeatCount}. ` : ''}
+                    Set an end date, a number of times, or both. Leave both empty to repeat forever.
+                  </p>
+                </>
               )}
               {task.repeat === 'weekly' && (
                 <div className="repeat-days-row">
@@ -324,7 +433,7 @@ export function TaskDetail({ taskId }: { taskId: string }) {
                         onClick={() => {
                           const cur = task.repeatDays ?? [];
                           const next = active ? cur.filter((d) => d !== day) : [...cur, day].sort((a, b) => a - b);
-                          updateTask(task.id, { repeatDays: next.length > 0 ? next : undefined });
+                          applyEdit({ repeatDays: next.length > 0 ? next : undefined });
                         }}
                         aria-pressed={active}
                       >
@@ -352,7 +461,7 @@ export function TaskDetail({ taskId }: { taskId: string }) {
                 className="field notes-area"
                 placeholder="Add context, links, or a rough plan… Markdown works here."
                 value={task.notes}
-                onChange={(e) => updateTask(task.id, { notes: e.target.value })}
+                onChange={(e) => applyEdit({ notes: e.target.value })}
                 rows={6}
               />
             </>
@@ -375,7 +484,7 @@ export function TaskDetail({ taskId }: { taskId: string }) {
                   {sub.done && <Check size={11} strokeWidth={3.2} />}
                 </button>
                 <span>{sub.title}</span>
-                <button className="row-x" onClick={() => updateTask(task.id, { subtasks: task.subtasks.filter((s) => s.id !== sub.id) })} aria-label={`Remove subtask ${sub.title}`}>
+                <button className="row-x" onClick={() => applyEdit({ subtasks: task.subtasks.filter((s) => s.id !== sub.id) })} aria-label={`Remove subtask ${sub.title}`}>
                   <X size={14} />
                 </button>
               </div>
@@ -404,7 +513,7 @@ export function TaskDetail({ taskId }: { taskId: string }) {
               {task.tags.map((tag) => (
                 <span key={tag} className="tag-chip">
                   #{tag}
-                  <button onClick={() => updateTask(task.id, { tags: task.tags.filter((t) => t !== tag) })} aria-label={`Remove tag ${tag}`}><X size={11} /></button>
+                  <button onClick={() => applyEdit({ tags: task.tags.filter((t) => t !== tag) })} aria-label={`Remove tag ${tag}`}><X size={11} /></button>
                 </span>
               ))}
               <input
@@ -416,7 +525,7 @@ export function TaskDetail({ taskId }: { taskId: string }) {
                     e.preventDefault();
                     addTag();
                   } else if (e.key === 'Backspace' && !tagInput && task.tags.length) {
-                    updateTask(task.id, { tags: task.tags.slice(0, -1) });
+                    applyEdit({ tags: task.tags.slice(0, -1) });
                   }
                 }}
                 onBlur={addTag}
@@ -441,7 +550,7 @@ export function TaskDetail({ taskId }: { taskId: string }) {
                           notify('Add a due date first, then choose a reminder.');
                           return;
                         }
-                        updateTask(task.id, { reminders: active ? task.reminders.filter((v) => v !== opt.value) : [...task.reminders, opt.value].sort((a, b) => a - b) });
+                        applyEdit({ reminders: active ? task.reminders.filter((v) => v !== opt.value) : [...task.reminders, opt.value].sort((a, b) => a - b) });
                       }}
                       aria-pressed={active}
                     >
@@ -462,7 +571,7 @@ export function TaskDetail({ taskId }: { taskId: string }) {
                       notify('Add a due date first.');
                       return;
                     }
-                    updateTask(task.id, { constantReminder: e.target.checked });
+                    applyEdit({ constantReminder: e.target.checked });
                   }}
                 />
                 <span className="switch-ui" />
@@ -478,9 +587,17 @@ export function TaskDetail({ taskId }: { taskId: string }) {
                   <MapPin size={14} />
                   <div>
                     <strong>{task.location.label}</strong>
-                    <span>{task.location.lat.toFixed(3)}, {task.location.lng.toFixed(3)} · reminds within 300 m</span>
+                    <span>{task.location.lat.toFixed(3)}, {task.location.lng.toFixed(3)} · reminds within 300 m while Tempo is open</span>
+                    <div className="location-pin-actions">
+                      <button type="button" className="btn btn-ghost btn-sm" onClick={() => setRouteOpen(true)}>
+                        <Navigation size={13} /> Show route
+                      </button>
+                      <button type="button" className="btn btn-ghost btn-sm" onClick={() => setMapOpen(true)}>
+                        <MapPin size={13} /> Change on map
+                      </button>
+                    </div>
                   </div>
-                  <button className="row-x" onClick={() => updateTask(task.id, { location: null })} aria-label="Remove location reminder"><X size={14} /></button>
+                  <button className="row-x" onClick={() => applyEdit({ location: null })} aria-label="Remove location reminder"><X size={14} /></button>
                 </div>
               ) : (
                 <div className="location-add">
@@ -491,11 +608,15 @@ export function TaskDetail({ taskId }: { taskId: string }) {
                     placeholder="e.g. Friday Market"
                     aria-label="Location label"
                   />
+                  <button className="btn btn-ghost btn-sm" onClick={() => setMapOpen(true)}>
+                    <MapPin size={13} /> Pick on map
+                  </button>
                   <button className="btn btn-ghost btn-sm" onClick={pinLocation} disabled={locating}>
                     <MapPin size={13} /> {locating ? 'Locating…' : 'Pin here'}
                   </button>
                 </div>
               )}
+              <p className="location-hint">Place reminders work only while Tempo is open. Tempo does not check your place in the background.</p>
             </div>
           </div>
         </section>
@@ -520,7 +641,7 @@ export function TaskDetail({ taskId }: { taskId: string }) {
                   ) : (
                     <div className="attachment-file"><Paperclip size={18} /><span>{att.name}</span></div>
                   )}
-                  <button className="attachment-x" onClick={() => updateTask(task.id, { attachments: task.attachments.filter((a) => a.id !== att.id) })} aria-label={`Remove ${att.name}`}>
+                  <button className="attachment-x" onClick={() => applyEdit({ attachments: task.attachments.filter((a) => a.id !== att.id) })} aria-label={`Remove ${att.name}`}>
                     <X size={12} />
                   </button>
                   {att.type.startsWith('image/') && <span className="attachment-name">{att.name}</span>}
@@ -541,7 +662,7 @@ export function TaskDetail({ taskId }: { taskId: string }) {
                 <button
                   key={person.id}
                   className={`assignee-chip ${active ? 'is-active' : ''}`}
-                  onClick={() => updateTask(task.id, { assignees: active ? task.assignees.filter((id) => id !== person.id) : [...task.assignees, person.id] })}
+                  onClick={() => applyEdit({ assignees: active ? task.assignees.filter((id) => id !== person.id) : [...task.assignees, person.id] })}
                   title={`${person.name} · ${person.email}`}
                 >
                   <Avatar person={person} size={22} />
@@ -569,7 +690,7 @@ export function TaskDetail({ taskId }: { taskId: string }) {
                       <strong>{author?.name ?? 'Someone'}</strong>
                       <span>{timeAgo(comment.createdAt)}</span>
                       {(comment.authorId === data.currentUserId || data.currentUserId === 'u-alex') && (
-                        <button className="comment-x" onClick={() => updateTask(task.id, { comments: task.comments.filter((c) => c.id !== comment.id) })} aria-label="Delete comment">
+                        <button className="comment-x" onClick={() => applyEdit({ comments: task.comments.filter((c) => c.id !== comment.id) })} aria-label="Delete comment">
                           <X size={12} />
                         </button>
                       )}
@@ -602,5 +723,46 @@ export function TaskDetail({ taskId }: { taskId: string }) {
         </div>
       </div>
     </aside>
+    {routeOpen && task.location && (
+      <LocationMapModal location={task.location} onClose={() => setRouteOpen(false)} />
+    )}
+    {mapOpen && (
+      <LocationPickerModal
+        initial={task.location ?? null}
+        label={locationLabel}
+        onPick={(loc) => {
+          applyEdit({ location: loc });
+          setLocationLabel(loc.label);
+          setMapOpen(false);
+          notify(`${loc.label} saved. Tempo will remind you near it while it is open, and can show the route.`, 'success');
+        }}
+        onClose={() => setMapOpen(false)}
+      />
+    )}
+    {deleteOpen && repeats && occDate && (
+      <Modal
+        title="Delete repeating task?"
+        subtitle={`“${task.title}” repeats. Choose which days to delete.`}
+        onClose={() => setDeleteOpen(false)}
+        size="sm"
+      >
+        <div className="repeat-delete-choices">
+          <button type="button" className="btn btn-soft" onClick={() => removeScoped('one')}>
+            <strong>Just this day</strong>
+            <em>{prettyDay(occDate)} only</em>
+          </button>
+          <button type="button" className="btn btn-soft" onClick={() => removeScoped('future')}>
+            <strong>This and future days</strong>
+            <em>From {prettyDay(occDate)} onward</em>
+          </button>
+          <button type="button" className="btn btn-danger" onClick={() => removeScoped('series')}>
+            <strong>Whole series</strong>
+            <em>Every repeat day</em>
+          </button>
+          <button type="button" className="btn btn-ghost" onClick={() => setDeleteOpen(false)}>Cancel</button>
+        </div>
+      </Modal>
+    )}
+    </>
   );
 }

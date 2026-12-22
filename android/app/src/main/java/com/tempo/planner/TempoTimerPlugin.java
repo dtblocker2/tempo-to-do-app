@@ -6,6 +6,7 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
+import android.os.PowerManager;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import com.getcapacitor.JSObject;
@@ -41,6 +42,7 @@ public class TempoTimerPlugin extends Plugin {
         boolean countdown = Boolean.TRUE.equals(call.getBoolean("countdown", false));
         long endAt = longValue(call.getDouble("endAt", 0.0));
         long elapsedMs = longValue(call.getDouble("elapsedMs", 0.0));
+        String taskId = call.getString("taskId", "");
         long now = System.currentTimeMillis();
 
         Intent open = new Intent(ctx, MainActivity.class);
@@ -56,12 +58,29 @@ public class TempoTimerPlugin extends Plugin {
             ctx, 1034, stop, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
 
+        Intent toggle = new Intent(ctx, TempoTimerActionReceiver.class);
+        toggle.setAction(TempoTimerActionReceiver.ACTION_TOGGLE_TIMER);
+        PendingIntent togglePi = PendingIntent.getBroadcast(
+            ctx, 1035, toggle, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
+        Intent done = new Intent(ctx, TempoTimerActionReceiver.class);
+        done.setAction(TempoTimerActionReceiver.ACTION_DONE_TASK);
+        if (taskId != null) done.putExtra("taskId", taskId);
+        PendingIntent donePi = PendingIntent.getBroadcast(
+            ctx, 1036, done, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
         NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_tempo)
             .setContentTitle(title == null ? "Focus timer" : title)
             .setContentText(text == null ? "" : text)
             .setContentIntent(tap)
-            .addAction(R.drawable.ic_stat_tempo, "Stop", stopPi)
+            .addAction(R.drawable.ic_stat_tempo, running ? "Pause" : "Resume", togglePi);
+        if (taskId != null && !taskId.isEmpty()) {
+            builder.addAction(R.drawable.ic_stat_tempo, "Done", donePi);
+        }
+        builder.addAction(R.drawable.ic_stat_tempo, "Stop", stopPi)
             .setCategory(NotificationCompat.CATEGORY_STOPWATCH)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOnlyAlertOnce(true)
@@ -153,6 +172,42 @@ public class TempoTimerPlugin extends Plugin {
             getContext().startActivity(intent);
         } catch (Exception ignored) {
             // Some phones use a different settings screen.
+        }
+        call.resolve();
+    }
+
+    /** True when Android is allowed to delay Tempo to save battery. */
+    @PluginMethod
+    public void getBatteryStatus(PluginCall call) {
+        boolean exempt = false;
+        try {
+            PowerManager pm = (PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
+            exempt = pm != null && pm.isIgnoringBatteryOptimizations(getContext().getPackageName());
+        } catch (Exception ignored) {
+            // Treat an unknown state as not exempt.
+        }
+        JSObject ret = new JSObject();
+        ret.put("exempt", exempt);
+        call.resolve(ret);
+    }
+
+    /** Open the phone screen that lets Tempo run without battery limits. */
+    @PluginMethod
+    public void openBatterySettings(PluginCall call) {
+        Context ctx = getContext();
+        try {
+            Intent direct = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            direct.setData(android.net.Uri.parse("package:" + ctx.getPackageName()));
+            direct.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(direct);
+        } catch (Exception e) {
+            try {
+                Intent list = new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                list.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(list);
+            } catch (Exception ignored) {
+                // Some phones do not offer this screen.
+            }
         }
         call.resolve();
     }

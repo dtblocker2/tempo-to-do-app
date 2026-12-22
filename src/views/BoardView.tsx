@@ -1,8 +1,9 @@
 import { useMemo, useState } from 'react';
 import { Plus, X } from 'lucide-react';
 import type { Priority, Task } from '../types';
-import { addDaysKey, dateKey } from '../lib/date';
-import { parseTaskInput } from '../lib/nlp';
+import { addDaysKey, dateKey, prettyDay, prettyTime } from '../lib/date';
+import { parseTaskInputs } from '../lib/nlp';
+import { checkMoveCommand, movePatch } from '../lib/quickAdd';
 import { useStore } from '../lib/store';
 import { dueBucket, PRIORITY_COLOR } from '../lib/tasks';
 import { useUi } from '../lib/ui';
@@ -80,25 +81,39 @@ export function BoardView({ tasks }: { tasks: Task[] }) {
 
   const handleAdd = (col: Column) => {
     if (!newTitle.trim()) return;
-    const parsed = parseTaskInput(newTitle, data.lists, new Date());
-    const extras: Partial<Task> = {};
-    if (groupBy === 'priority' && parsed.priority === 'none') extras.priority = col.id as Priority;
-    if (groupBy === 'list' && !parsed.listId) extras.listId = col.id;
-    if (groupBy === 'due' && !parsed.dueDate) {
-      if (col.id === 'overdue') extras.dueDate = addDaysKey(today, -1);
-      else if (col.id === 'today') extras.dueDate = today;
-      else if (col.id === 'upcoming') extras.dueDate = addDaysKey(today, 3);
+    const nowDate = new Date();
+    const move = checkMoveCommand(newTitle, data, nowDate);
+    if (move) {
+      if (move.status === 'missing') {
+        notify(`No active task matches “${move.query}”.`, 'warning');
+        return;
+      }
+      updateTask(move.task.id, movePatch(move.move));
+      notify(`Moved “${move.task.title}” to ${move.move.dueDate ? prettyDay(move.move.dueDate) : 'a new date'}${move.move.dueTime ? `, ${prettyTime(move.move.dueTime)}` : ''}`, 'success');
+      setNewTitle('');
+      setAddingCol(null);
+      return;
     }
-    addTask({
-      title: parsed.title,
-      listId: parsed.listId ?? (groupBy === 'list' ? col.id : 'inbox'),
-      dueDate: parsed.dueDate,
-      dueTime: parsed.dueTime,
-      priority: parsed.priority,
-      tags: parsed.tags,
-      repeat: parsed.repeat,
-      durationMin: parsed.durationMin,
-      ...extras,
+    parseTaskInputs(newTitle, data.lists, nowDate).forEach((parsed) => {
+      const extras: Partial<Task> = {};
+      if (groupBy === 'priority' && parsed.priority === 'none') extras.priority = col.id as Priority;
+      if (groupBy === 'list' && !parsed.listId) extras.listId = col.id;
+      if (groupBy === 'due' && !parsed.dueDate) {
+        if (col.id === 'overdue') extras.dueDate = addDaysKey(today, -1);
+        else if (col.id === 'today') extras.dueDate = today;
+        else if (col.id === 'upcoming') extras.dueDate = addDaysKey(today, 3);
+      }
+      addTask({
+        title: parsed.title,
+        listId: parsed.listId ?? (groupBy === 'list' ? col.id : 'inbox'),
+        dueDate: parsed.dueDate,
+        dueTime: parsed.dueTime,
+        priority: parsed.priority,
+        tags: parsed.tags,
+        repeat: parsed.repeat,
+        durationMin: parsed.durationMin,
+        ...extras,
+      });
     });
     setNewTitle('');
     setAddingCol(null);

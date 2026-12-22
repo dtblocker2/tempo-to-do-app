@@ -158,6 +158,7 @@ export function DiaryView() {
   const [annotateDoc, setAnnotateDoc] = useState<DiaryCanvasDoc | null>(null);
   const [canvasOpen, setCanvasOpen] = useState(false);
   const [annotateSource, setAnnotateSource] = useState<Attachment | null>(null);
+  const [annotatePage, setAnnotatePage] = useState(0);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const viewing = viewingId ? data.diaries.find((d) => d.id === viewingId) ?? null : null;
@@ -413,7 +414,7 @@ export function DiaryView() {
     }
   };
 
-  const annotateFile = async (file: Attachment) => {
+  const annotateFile = async (file: Attachment, pageIndex = 0) => {
     const isPdf = isPdfFile(file);
     const isImage = file.type.startsWith('image/');
     if (!isPdf && !isImage) {
@@ -425,11 +426,11 @@ export function DiaryView() {
       let width = 0;
       let height = 0;
       if (isPdf) {
-        const rendered = await renderPdfPageToImage(file.dataUrl, 0, 1.5);
+        // Render the page the user chose, so every page can be annotated on its own.
+        const rendered = await renderPdfPageToImage(file.dataUrl, pageIndex, 1.5);
         dataUrl = rendered.dataUrl;
         width = rendered.width;
         height = rendered.height;
-        if (rendered.numPages > 1) notify(`Showing page 1 of ${rendered.numPages}`, 'default');
       } else {
         const img = new Image();
         await new Promise<void>((resolve, reject) => {
@@ -442,6 +443,7 @@ export function DiaryView() {
       }
       const doc = docFromImage(dataUrl, Math.max(320, width || 1000), Math.max(320, height || 640));
       setAnnotateDoc(doc);
+      setAnnotatePage(pageIndex);
       setAnnotateSource(file);
       setFileViewer(null);
       setCanvasOpen(true);
@@ -852,7 +854,13 @@ export function DiaryView() {
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxHeight: '70vh', overflow: 'auto' }}>
                   {pdfPages.map((page, i) => (
-                    <img key={i} src={page} alt={`Page ${i + 1}`} style={{ width: '100%', borderRadius: 6, border: '1px solid var(--border)' }} />
+                    <div key={i} className="pdf-page">
+                      <img src={page} alt={`Page ${i + 1}`} style={{ width: '100%', borderRadius: 6, border: '1px solid var(--border)' }} />
+                      <div className="pdf-page-foot">
+                        <span>Page {i + 1} of {pdfPages.length}</span>
+                        <button type="button" className="btn btn-soft btn-sm" onClick={() => { const f = fileViewer; setFileViewer(null); void annotateFile(f, i); }}><PenTool size={13} /> Annotate this page</button>
+                      </div>
+                    </div>
                   ))}
                 </div>
               )
@@ -861,7 +869,7 @@ export function DiaryView() {
               <a href={fileViewer.dataUrl} download={fileViewer.name} className="btn btn-primary">Download {fileViewer.name}</a>
             )}
             <div className="diary-viewer-actions">
-              {canAnnotateFile(fileViewer) && (
+              {canAnnotateFile(fileViewer) && !isPdfFile(fileViewer) && (
                 <button type="button" className="btn btn-soft btn-sm" onClick={() => void annotateFile(fileViewer)}><PenTool size={14} /> Annotate</button>
               )}
               <a href={fileViewer.dataUrl} download={fileViewer.name} className="btn btn-ghost btn-sm" onClick={(e) => e.stopPropagation()}><Download size={14} /> Save</a>
@@ -885,15 +893,17 @@ export function DiaryView() {
           initial={annotateDoc ?? undefined}
           title={annotateSource?.name || 'Annotate'}
           customFonts={customFonts.map((f) => ({ name: f.name, family: f.family }))}
-          onClose={() => { setCanvasOpen(false); setAnnotateDoc(null); setAnnotateSource(null); }}
+          onClose={() => { setCanvasOpen(false); setAnnotateDoc(null); setAnnotateSource(null); setAnnotatePage(0); }}
           onSave={async (doc, preview) => {
             const baseName = annotateSource ? annotateSource.name.replace(/\.[^.]+$/, '') : 'annotated';
+            const pageSuffix = annotateSource && isPdfFile(annotateSource) ? `-page-${annotatePage + 1}` : '';
             const thumb = await makeThumb(preview);
-            addDiaryFile({ name: `${baseName}-annotated.png`, type: 'image/png', dataUrl: preview, thumb });
+            addDiaryFile({ name: `${baseName}${pageSuffix}-annotated.png`, type: 'image/png', dataUrl: preview, thumb });
             setCanvasOpen(false);
             setAnnotateDoc(null);
             setAnnotateSource(null);
-            notify('Annotated image saved to diary files', 'success');
+            setAnnotatePage(0);
+            notify(annotateSource && isPdfFile(annotateSource) ? `Annotated page ${annotatePage + 1} saved to diary files` : 'Annotated image saved to diary files', 'success');
           }}
         />
       )}
